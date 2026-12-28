@@ -77,7 +77,17 @@ $dir = "$env:LOCALAPPDATA\hermes-kakao-mcp"
 }
 ```
 
-키와 복호화된 DB는 파일로 저장하지 않습니다. DB 키를 KakaoTalk 프로세스 메모리에서 찾기 위해 watcher가 지정된 방을 한 번씩 열며, 이때 카카오톡에서 메시지가 읽음으로 바뀔 수 있습니다.
+키와 복호화된 DB는 파일로 저장하지 않습니다. DB 키를 KakaoTalk 프로세스 메모리에서 찾기 위해 watcher가 켜질 때와 DB 읽기가 끊겼을 때 지정된 방을 잠깐 열며, 이때 카카오톡에서 메시지가 읽음으로 바뀔 수 있습니다. 이미 열려 있는 방은 새로 열거나 닫지 않습니다. 그다음 새 메시지를 읽을 때는 방을 열지 않습니다.
+
+### 방을 열지 않을 시간 정하기
+
+`backend_collector.no_open_hours`에 적은 시간에는 watcher가 방을 스스로 열지 않습니다. PC의 현지 시각이고 `from`은 포함, `until`은 제외합니다. 아래는 오전 1시부터 9시 전까지입니다.
+
+```json
+"no_open_hours": {"from": 1, "until": 9}
+```
+
+이 시간에 watcher가 켜지면 상태가 `backend_no_open_hours`가 됩니다. 감시할 방을 직접 열어 두면 30초(`bootstrap_retry_seconds`) 안에 시작하고, 열지 않으면 시간이 지난 뒤 스스로 열어 밀린 메시지부터 읽습니다. MCP 도구 `kakao_read_room`과 `kakao_observe_room`에는 적용되지 않습니다.
 
 ## PC에서 확인하기
 

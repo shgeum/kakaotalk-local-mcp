@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use chrono::{Local, Timelike};
 use encoding_rs::EUC_KR;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, params};
@@ -15,7 +16,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::adapters::KakaoAdapter;
-use crate::config::{AdapterKind, RoomConfig, Settings};
+use crate::config::{AdapterKind, NoOpenHours, RoomConfig, Settings};
 use crate::errors::{Error, Result};
 
 pub const SELF_SENDER: &str = "self";
@@ -773,10 +774,16 @@ impl EphemeralV2Collector {
                 "The installed KakaoTalk version has not passed the backend safety gate",
             ));
         }
+        let no_open_hours = backend.no_open_hours;
         let chatlist_path = user_dir.join("chat_data").join("chatListInfo.edb");
         let talkuser_path = user_dir.join("TalkUserDB.edb");
-        let (mut metadata_keys, metadata_stats) =
-            recover_in_room(adapter, &selected[0].title, pid, &chatlist_path)?;
+        let (mut metadata_keys, metadata_stats) = recover_in_room(
+            adapter,
+            &selected[0].title,
+            pid,
+            &chatlist_path,
+            no_open_hours,
+        )?;
         let mut totals = metadata_stats;
         let Some(chatlist_key) = metadata_keys.remove(&chatlist_path) else {
             return Err(Error::new(
@@ -793,8 +800,13 @@ impl EphemeralV2Collector {
             Err(error)
                 if error.code() == "backend_room_mapping_ambiguous" && talkuser_path.is_file() =>
             {
-                let (mut talkuser_keys, talkuser_stats) =
-                    recover_in_room(adapter, &selected[0].title, pid, &talkuser_path)?;
+                let (mut talkuser_keys, talkuser_stats) = recover_in_room(
+                    adapter,
+                    &selected[0].title,
+                    pid,
+                    &talkuser_path,
+                    no_open_hours,
+                )?;
                 add_stats(&mut totals, talkuser_stats);
                 let Some(talkuser_key) = talkuser_keys.remove(&talkuser_path) else {
                     return Err(Error::new(
@@ -821,7 +833,8 @@ impl EphemeralV2Collector {
             let source = user_dir
                 .join("chat_data")
                 .join(format!("chatLogs_{}.edb", mapping[&room.room_id]));
-            let (mut room_keys, room_stats) = recover_in_room(adapter, &room.title, pid, &source)?;
+            let (mut room_keys, room_stats) =
+                recover_in_room(adapter, &room.title, pid, &source, no_open_hours)?;
             add_stats(&mut totals, room_stats);
             let Some(key) = room_keys.remove(&source) else {
                 return Err(Error::new(
@@ -927,13 +940,35 @@ fn add_stats(total: &mut RecoveryStats, next: RecoveryStats) {
     total.matched_database_count += next.matched_database_count;
 }
 
+/// Opening a room can mark its messages as read, so in the excluded hours the owner has to do it.
+fn enter_room(
+    adapter: &mut dyn KakaoAdapter,
+    title: &str,
+    no_open_hours: Option<NoOpenHours>,
+    hour: u32,
+) -> Result<()> {
+    if !no_open_hours.is_some_and(|hours| hours.contains(hour)) {
+        return adapter.begin_room_session(title);
+    }
+    adapter.enter_open_room(title).map_err(|error| {
+        if error.code() != "room_not_open" {
+            return error;
+        }
+        Error::new(
+            "backend_no_open_hours",
+            "Rooms are not opened automatically at this hour; open the watched room to continue",
+        )
+    })
+}
+
 fn recover_in_room(
     adapter: &mut dyn KakaoAdapter,
     title: &str,
     pid: u32,
     target: &Path,
+    no_open_hours: Option<NoOpenHours>,
 ) -> KeyRecoveryResult {
-    adapter.begin_room_session(title)?;
+    enter_room(adapter, title, no_open_hours, Local::now().hour())?;
     let recovered = recover_loaded_keys(pid, &[target.to_owned()]);
     let cleanup = adapter.end_room_session(title);
     match (recovered, cleanup) {
@@ -1407,6 +1442,49 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(1, OTHER_SENDER), (2, SELF_SENDER), (3, OTHER_SENDER)]
         );
+    }
+
+    /// Has one open room, and notes every attempt to open another.
+    struct Rooms {
+        open: &'static str,
+        opened: Vec<String>,
+    }
+
+    impl KakaoAdapter for Rooms {
+        fn health(&mut self) -> Result<serde_json::Map<String, Value>> {
+            unreachable!()
+        }
+        fn begin_room_session(&mut self, title: &str) -> Result<()> {
+            self.opened.push(title.to_owned());
+            Ok(())
+        }
+        fn enter_open_room(&mut self, title: &str) -> Result<()> {
+            if title == self.open {
+                return Ok(());
+            }
+            Err(Error::new("room_not_open", ""))
+        }
+        fn read_raw(&mut self, _: &str) -> Result<String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn during_excluded_hours_only_a_room_the_owner_opened_is_used() {
+        let mut rooms = Rooms {
+            open: "열린 방",
+            opened: Vec::new(),
+        };
+        let night = Some(NoOpenHours { from: 1, until: 9 });
+        enter_room(&mut rooms, "열린 방", night, 1).unwrap();
+        let error = enter_room(&mut rooms, "닫힌 방", night, 8).unwrap_err();
+        assert_eq!(error.code(), "backend_no_open_hours");
+        assert!(rooms.opened.is_empty());
+
+        enter_room(&mut rooms, "닫힌 방", night, 9).unwrap();
+        enter_room(&mut rooms, "닫힌 방", night, 0).unwrap();
+        enter_room(&mut rooms, "닫힌 방", None, 3).unwrap();
+        assert_eq!(rooms.opened.len(), 3);
     }
 
     #[test]
