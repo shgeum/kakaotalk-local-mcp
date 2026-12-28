@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Map, Value, json};
 
 use hermes_kakao_mcp::adapters::win32::{Timing, Win32KakaoAdapter, native_adapter};
+use hermes_kakao_mcp::backend_watch;
 use hermes_kakao_mcp::config::{AdapterKind, Settings, load_settings};
 use hermes_kakao_mcp::errors::{Error, Result};
 use hermes_kakao_mcp::room_setup::{adopt_single_open_room, merge_discovered_rooms};
@@ -32,6 +33,12 @@ enum Command {
     ScheduleCandidateCount,
     /// Read RAM-only backend watcher status without content
     BackendStatus,
+    /// Run the version-gated, RAM-only KakaoTalk database watcher
+    BackendWatch {
+        /// Bootstrap, observe selected rooms once, then exit
+        #[arg(long)]
+        once: bool,
+    },
     /// Validate config without reading KakaoTalk
     ValidateConfig,
     /// Run stdio MCP server
@@ -227,7 +234,9 @@ fn report(command: Command, config: Option<&Path>) -> Result<Value> {
         } => adopt(&settings, &room_id, &my_name, self_chat),
         Command::DiscoverAllRooms { apply } => discover(settings, apply),
         Command::MeasureRoom { room_id, rounds } => measure(&settings, &room_id, rounds),
-        Command::Serve | Command::Watch { .. } => unreachable!("handled in main"),
+        Command::Serve | Command::Watch { .. } | Command::BackendWatch { .. } => {
+            unreachable!("handled in main")
+        }
     }
 }
 
@@ -261,6 +270,22 @@ fn watch(config: Option<&Path>, rooms: Vec<String>, once: bool) -> Result<ExitCo
     })
 }
 
+fn run_backend_watch_command(config: Option<&Path>, once: bool) -> Result<ExitCode> {
+    let settings = load_settings(config)?;
+    let stop = Arc::new(watcher::Stop::default());
+    let signal = Arc::clone(&stop);
+    ctrlc::set_handler(move || signal.request())
+        .map_err(|error| Error::Internal(Box::new(error)))?;
+    let all_ok = backend_watch::run(settings, once, &stop, |cycle| println!("{cycle}"))?;
+    Ok(if stop.requested() {
+        ExitCode::from(130)
+    } else if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -272,6 +297,9 @@ fn main() -> ExitCode {
             }
         },
         Command::Watch { rooms, once } => finish(watch(cli.config.as_deref(), rooms, once)),
+        Command::BackendWatch { once } => {
+            finish(run_backend_watch_command(cli.config.as_deref(), once))
+        }
         command => finish(report(command, cli.config.as_deref()).map(|value| {
             print_json(value);
             ExitCode::SUCCESS

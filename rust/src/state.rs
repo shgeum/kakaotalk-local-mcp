@@ -204,6 +204,221 @@ impl StateStore {
         Ok(status)
     }
 
+    pub fn backend_cursor(&self, room_id: &str, source_hash: &str) -> Result<Option<i64>> {
+        let row = self
+            .connection
+            .query_row(
+                "SELECT source_hash, last_log_id FROM backend_room_state WHERE room_id = ?",
+                [room_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((stored_hash, last_log_id)) = row else {
+            return Ok(None);
+        };
+        if stored_hash != source_hash {
+            return Err(Error::new(
+                "backend_source_changed",
+                "The backend source identity changed; automatic re-baselining was refused",
+            ));
+        }
+        Ok(Some(last_log_id))
+    }
+
+    pub fn migrate_backend_source_identity(
+        &mut self,
+        room_id: &str,
+        legacy_source_hash: &str,
+        source_hash: &str,
+    ) -> Result<bool> {
+        if legacy_source_hash.len() != 64 || source_hash.len() != 64 {
+            return Err(Error::new(
+                "invalid_backend_cursor",
+                "backend source identity is invalid",
+            ));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<String> = transaction
+            .query_row(
+                "SELECT source_hash FROM backend_room_state WHERE room_id = ?",
+                [room_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(false);
+        };
+        if stored == source_hash {
+            return Ok(false);
+        }
+        if stored != legacy_source_hash {
+            return Err(Error::new(
+                "backend_source_changed",
+                "The backend source identity changed; migration was refused",
+            ));
+        }
+        let updated = transaction.execute(
+            "UPDATE backend_room_state SET source_hash = ? WHERE room_id = ? AND source_hash = ?",
+            params![source_hash, room_id, legacy_source_hash],
+        )?;
+        if updated != 1 {
+            return Err(Error::new(
+                "backend_cursor_race",
+                "backend cursor changed concurrently",
+            ));
+        }
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    pub fn ensure_backend_cursor(
+        &mut self,
+        room_id: &str,
+        source_hash: &str,
+        baseline_log_id: i64,
+    ) -> Result<(bool, i64)> {
+        if baseline_log_id < 0 || source_hash.len() != 64 {
+            return Err(Error::new(
+                "invalid_backend_cursor",
+                "backend cursor input is invalid",
+            ));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<(String, i64)> = transaction
+            .query_row(
+                "SELECT source_hash, last_log_id FROM backend_room_state WHERE room_id = ?",
+                [room_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((stored_hash, last_log_id)) = stored {
+            if stored_hash != source_hash {
+                return Err(Error::new(
+                    "backend_source_changed",
+                    "The backend source identity changed; automatic re-baselining was refused",
+                ));
+            }
+            transaction.commit()?;
+            return Ok((false, last_log_id));
+        }
+        let now = unix_time();
+        transaction.execute(
+            "INSERT INTO backend_room_state(room_id, source_hash, last_log_id, baseline_at, observed_at)
+             VALUES (?, ?, ?, ?, ?)",
+            params![room_id, source_hash, baseline_log_id, now, now],
+        )?;
+        transaction.commit()?;
+        Ok((true, baseline_log_id))
+    }
+
+    pub fn commit_backend_batch(
+        &mut self,
+        room_id: &str,
+        source_hash: &str,
+        expected_log_id: i64,
+        observed_through_log_id: i64,
+        candidates: &[(String, String, Value)],
+    ) -> Result<usize> {
+        if observed_through_log_id < expected_log_id {
+            return Err(Error::new(
+                "invalid_backend_cursor",
+                "backend cursor cannot move backwards",
+            ));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let stored: Option<(String, i64)> = transaction
+            .query_row(
+                "SELECT source_hash, last_log_id FROM backend_room_state WHERE room_id = ?",
+                [room_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if stored
+            .as_ref()
+            .is_none_or(|(hash, cursor)| hash != source_hash || *cursor != expected_log_id)
+        {
+            return Err(Error::new(
+                "backend_cursor_race",
+                "backend cursor is missing, changed, or was advanced concurrently",
+            ));
+        }
+        let now = unix_time();
+        let mut created = 0;
+        for (candidate_id, source_fingerprint, payload) in candidates {
+            created += transaction.execute(
+                "INSERT OR IGNORE INTO schedule_candidates(
+                     candidate_id, room_id, source_fingerprint, status,
+                     payload_json, calendar_event_id, created_at, updated_at
+                 ) VALUES (?, ?, ?, 'pending_analysis', ?, NULL, ?, ?)",
+                params![
+                    candidate_id,
+                    room_id,
+                    source_fingerprint,
+                    payload.to_string(),
+                    now,
+                    now
+                ],
+            )?;
+        }
+        let updated = transaction.execute(
+            "UPDATE backend_room_state SET last_log_id = ?, observed_at = ?
+             WHERE room_id = ? AND source_hash = ? AND last_log_id = ?",
+            params![
+                observed_through_log_id,
+                now,
+                room_id,
+                source_hash,
+                expected_log_id
+            ],
+        )?;
+        if updated != 1 {
+            return Err(Error::new(
+                "backend_cursor_race",
+                "backend cursor changed concurrently",
+            ));
+        }
+        transaction.commit()?;
+        Ok(created)
+    }
+
+    pub fn update_backend_collector_status(
+        &self,
+        status: &str,
+        watched_room_count: usize,
+        mapped_room_count: usize,
+        error_code: Option<&str>,
+        last_candidate_count: usize,
+    ) -> Result<()> {
+        self.connection.execute(
+            "INSERT INTO backend_collector_status(
+                 singleton, status, mode, watched_room_count, mapped_room_count,
+                 last_cycle_at, error_code, last_candidate_count
+             ) VALUES (1, ?, 'ram_only_v2', ?, ?, ?, ?, ?)
+             ON CONFLICT(singleton) DO UPDATE SET
+                 status = excluded.status,
+                 watched_room_count = excluded.watched_room_count,
+                 mapped_room_count = excluded.mapped_room_count,
+                 last_cycle_at = excluded.last_cycle_at,
+                 error_code = excluded.error_code,
+                 last_candidate_count = excluded.last_candidate_count",
+            params![
+                status,
+                watched_room_count as i64,
+                mapped_room_count as i64,
+                unix_time(),
+                error_code,
+                last_candidate_count as i64
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn update_snapshot(&mut self, room_id: &str, messages: &[Message]) -> Result<Observation> {
         let current_digests = tail_digests(messages);
         let fingerprint = snapshot_fingerprint(room_id, messages);
@@ -649,6 +864,73 @@ mod tests {
         assert_eq!(
             state.pending_schedule_candidates(20).unwrap()[0]["candidate_id"],
             "pending"
+        );
+    }
+
+    #[test]
+    fn backend_cursor_baseline_commit_and_source_guard_are_atomic() {
+        let (_directory, mut state) = store();
+        let source_hash = "a".repeat(64);
+        let other_hash = "b".repeat(64);
+        assert_eq!(state.backend_cursor("room-a", &source_hash).unwrap(), None);
+        assert_eq!(
+            state
+                .ensure_backend_cursor("room-a", &source_hash, 10)
+                .unwrap(),
+            (true, 10)
+        );
+        assert_eq!(
+            state.backend_cursor("room-a", &source_hash).unwrap(),
+            Some(10)
+        );
+        assert_eq!(
+            state
+                .backend_cursor("room-a", &other_hash)
+                .unwrap_err()
+                .code(),
+            "backend_source_changed"
+        );
+        let candidates = vec![(
+            "candidate-a".to_owned(),
+            "f".repeat(64),
+            json!({"context": [{"text": "9월 3일 회의"}]}),
+        )];
+        assert_eq!(
+            state
+                .commit_backend_batch("room-a", &source_hash, 10, 12, &candidates)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            state.backend_cursor("room-a", &source_hash).unwrap(),
+            Some(12)
+        );
+        assert_eq!(
+            state
+                .commit_backend_batch("room-a", &source_hash, 10, 13, &candidates)
+                .unwrap_err()
+                .code(),
+            "backend_cursor_race"
+        );
+        assert_eq!(state.pending_schedule_candidates(20).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn backend_cursor_identity_migration_preserves_position() {
+        let (_directory, mut state) = store();
+        let legacy_hash = "a".repeat(64);
+        let current_hash = "b".repeat(64);
+        state
+            .ensure_backend_cursor("room-a", &legacy_hash, 42)
+            .unwrap();
+        assert!(
+            state
+                .migrate_backend_source_identity("room-a", &legacy_hash, &current_hash)
+                .unwrap()
+        );
+        assert_eq!(
+            state.backend_cursor("room-a", &current_hash).unwrap(),
+            Some(42)
         );
     }
 }

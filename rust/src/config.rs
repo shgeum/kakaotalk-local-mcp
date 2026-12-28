@@ -236,7 +236,7 @@ fn parse_settings(config_path: PathBuf, data: &Map<String, Value>) -> Result<Set
 
     // Settings of the Python edition's send feature. This edition cannot send, so
     // they are only checked, to accept and reject the same shared files.
-    bool_or(data, "send_enabled", false)
+    let send_enabled = bool_or(data, "send_enabled", false)
         .ok_or_else(|| Error::config("send_enabled must be true or false"))?;
     bounded_int(data, "max_message_chars", 500, 1, 2000)?;
     bounded_int(data, "operation_ttl_seconds", 60, 10, 300)?;
@@ -256,6 +256,15 @@ fn parse_settings(config_path: PathBuf, data: &Map<String, Value>) -> Result<Set
             return Err(Error::config("backend_collector must be null or an object"));
         }
     };
+    if send_enabled
+        && backend_collector
+            .as_ref()
+            .is_some_and(|backend| backend.enabled)
+    {
+        return Err(Error::config(
+            "An enabled backend_collector requires send_enabled=false",
+        ));
+    }
     let webhook = match data.get("webhook") {
         None | Some(Value::Null) => None,
         Some(Value::Object(raw)) => Some(parse_webhook(raw)?),
@@ -609,6 +618,15 @@ mod tests {
         };
         let settings = load(config("win32", json!(["room-one"]))).unwrap();
         assert!(settings.backend_enabled());
+        assert!(
+            message(json!({
+                "adapter": "win32",
+                "send_enabled": true,
+                "rooms": [{"id": "room-one", "title": "private"}],
+                "backend_collector": {"enabled": true, "room_ids": ["room-one"]}
+            }))
+            .contains("send_enabled=false")
+        );
         assert!(message(config("mock", json!(["room-one"]))).contains("win32"));
         assert!(message(config("win32", json!(["other"]))).contains("allowlisted"));
         assert!(message(config("win32", json!([]))).contains("1 to 16"));

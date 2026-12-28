@@ -4,7 +4,7 @@ Windows x64에서 Python 설치 없이 exe 하나로 실행합니다. MCP 도구
 
 `config.json`과 상태 DB는 Python 버전과 같은 형식을 씁니다. `send_enabled`는 값이 올바른지만 확인하고 사용하지 않습니다.
 
-backend watcher(DB 감시)는 이 버전에 없습니다. 필요하면 [Python 버전과 함께](#python-버전의-db-감시와-함께-쓰기) 사용해 주세요.
+선택한 허용 방의 KakaoTalk v2 DB를 메모리에서 읽는 watcher도 포함합니다. 읽기 전용이며 승인된 방만 처리합니다.
 
 ## 설치
 
@@ -46,22 +46,22 @@ $dir = "$env:LOCALAPPDATA\hermes-kakao-mcp"
 
 `Ctrl+C`를 누르면 대기 중에는 바로 종료합니다. 방을 읽는 중이면 현재 방의 클립보드와 창을 복구한 뒤 다음 방으로 넘어가지 않고 종료합니다. 종료 코드는 `130`입니다. 작업 관리자에서 강제로 종료하면 복구하지 못할 수 있습니다.
 
-## Python 버전의 DB 감시와 함께 쓰기
+## DB watcher
 
-채팅방 읽기와 MCP 서버는 Rust exe가, DB 감시는 Python 버전이 맡습니다. 두 프로그램이 같은 `config.json`과 상태 DB를 씁니다.
+`config.json`에서 `backend_collector.enabled`를 켜고, `room_ids`에 감시할 허용 방만 적습니다. `expected_client_version`에는 실제 PC에 설치된 버전을 지정해야 합니다. 버전이 일치하지 않으면 DB 접근을 시작하지 않습니다. DB watcher는 자동 답장을 허용하지 않습니다.
 
-1. 저장소 폴더의 `config.json`을 복사하지 말고 그대로 가리키게 설치합니다. 복사하면 상태 DB가 따로 생겨 DB 감시가 찾은 일정 후보가 보이지 않습니다.
+한 번 확인하려면 다음을 실행합니다.
 
-   ```powershell
-   powershell -ExecutionPolicy Bypass -File .\install.ps1 -UseConfig C:\경로\kakaotalk-local-mcp\config.json
-   ```
+```powershell
+$dir = "$env:LOCALAPPDATA\hermes-kakao-mcp"
+& "$dir\hermes-kakao-mcp.exe" --config "$dir\config.json" backend-watch --once
+```
 
-2. MCP 클라이언트에는 Rust exe만 등록합니다. 기존 Python 서버 항목은 지웁니다.
-3. DB 감시는 저장소의 `scripts\install-backend-watcher-task.ps1`로 설치하고 제거합니다. 이 폴더의 설치와 제거 스크립트는 Python 버전을 건드리지 않습니다.
+계속 감시하려면 `--once`를 빼고 실행합니다. `Ctrl+C`로 종료할 수 있습니다. `backend-status`는 메시지 내용을 읽지 않고 마지막 상태만 보여 줍니다.
 
-- `config.json`을 바꾼 뒤에는 두 프로그램을 모두 다시 시작합니다.
-- DB 감시가 맡은 방에는 `kakao_observe_room`이나 `watch`를 쓰지 않습니다. 같은 메시지가 일정 후보로 두 번 등록될 수 있습니다.
-- DB 감시는 시작할 때 카카오톡 창을 잠깐 엽니다. 그 순간에 Rust로 읽으면 실패할 수 있으며, 잠시 뒤 다시 읽으면 됩니다.
+처음 실행한 방은 현재 로그 ID를 기준선으로 저장하고, 다음 실행부터 새 텍스트만 처리합니다. 일정 후보는 기존 MCP 도구에서 확인할 수 있습니다. DB watcher가 맡은 방에는 `kakao_observe_room`이나 `watch`를 함께 쓰지 마세요. 같은 메시지가 두 번 일정 후보가 될 수 있습니다.
+
+키와 복호화된 DB는 파일로 저장하지 않습니다. DB 키를 KakaoTalk 프로세스 메모리에서 찾기 위해 watcher가 지정된 방을 한 번씩 열며, 이때 카카오톡에서 메시지가 읽음으로 바뀔 수 있습니다.
 
 ## PC에서 확인하기
 

@@ -27,7 +27,7 @@ impl Stop {
         *self.requested.lock().unwrap()
     }
 
-    fn wait(&self, interval: Duration) -> bool {
+    pub(crate) fn wait(&self, interval: Duration) -> bool {
         let (requested, _) = self
             .wake
             .wait_timeout_while(self.requested.lock().unwrap(), interval, |stop| !*stop)
