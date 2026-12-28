@@ -1,0 +1,273 @@
+{
+  "tools": [
+    {
+      "name": "kakao_health",
+      "description": "Check health and approved source aliases without reading conversation content.",
+      "inputSchema": {
+        "properties": {},
+        "title": "kakao_healthArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_healthDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_allowed_rooms",
+      "description": "List only opaque local room IDs from the fail-closed allowlist; titles are never exposed.",
+      "inputSchema": {
+        "properties": {},
+        "title": "kakao_allowed_roomsArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_allowed_roomsDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_read_room",
+      "description": "Read up to 50 recent messages from one exact allowlisted room.\n\nOn Windows a closed room is searched and opened through the visible KakaoTalk UI,\ntitle-verified, and closed after the stable read. The previous foreground and text\nclipboard are restored. Non-text clipboards fail closed without mutation.\n",
+      "inputSchema": {
+        "properties": {
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "max_messages": {
+            "default": 10,
+            "title": "Max Messages",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "room_id"
+        ],
+        "title": "kakao_read_roomArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_read_roomDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_observe_room",
+      "description": "Update a local hash baseline and enqueue only new incoming text for one allowed room.\n\nThe first call creates a baseline and never replays old messages. This function does not call an AI.\n",
+      "inputSchema": {
+        "properties": {
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id"
+        ],
+        "title": "kakao_observe_roomArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_observe_roomDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_poll_events",
+      "description": "Drain watcher events already stored locally; this call does not touch the KakaoTalk UI.",
+      "inputSchema": {
+        "properties": {
+          "room_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Room Id"
+          },
+          "limit": {
+            "default": 20,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "kakao_poll_eventsArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_poll_eventsDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_poll_schedule_candidates",
+      "description": "Read pending local schedule candidates without touching KakaoTalk or a calendar.\n\nCandidates contain only an opaque room id, source fingerprint, and bounded\ncontext. This tool never replies to a KakaoTalk source chat.\n",
+      "inputSchema": {
+        "properties": {
+          "limit": {
+            "default": 20,
+            "title": "Limit",
+            "type": "integer"
+          }
+        },
+        "title": "kakao_poll_schedule_candidatesArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_poll_schedule_candidatesDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_get_schedule_candidate",
+      "description": "Read one opaque schedule candidate, including a user-choice hold.\n\nOnly use a candidate ID already presented by the schedule workflow. This\ndoes not enumerate rooms or read the KakaoTalk UI.\n",
+      "inputSchema": {
+        "properties": {
+          "candidate_id": {
+            "title": "Candidate Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "candidate_id"
+        ],
+        "title": "kakao_get_schedule_candidateArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_get_schedule_candidateDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_update_schedule_candidate",
+      "description": "Record a scheduling decision for one candidate.\n\nUse ``registered`` only after the calendar owner performed a successful\nwrite and read back its real calendar event id. This tool cannot send any\nKakaoTalk message.\n",
+      "inputSchema": {
+        "properties": {
+          "candidate_id": {
+            "title": "Candidate Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "calendar_event_id": {
+            "default": "",
+            "title": "Calendar Event Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "candidate_id",
+          "status"
+        ],
+        "title": "kakao_update_schedule_candidateArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_update_schedule_candidateDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_prepare_reply",
+      "description": "Prepare an expiring one-time reply after re-reading and matching the transcript hash.\n\nPreparation never sends a message. It returns a confirmation code bound to the exact draft.\n",
+      "inputSchema": {
+        "properties": {
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "expected_fingerprint": {
+            "title": "Expected Fingerprint",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "idempotency_key": {
+            "default": "",
+            "title": "Idempotency Key",
+            "type": "string"
+          }
+        },
+        "required": [
+          "room_id",
+          "expected_fingerprint",
+          "text"
+        ],
+        "title": "kakao_prepare_replyArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_prepare_replyDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_commit_reply",
+      "description": "Send one prepared reply exactly once.\n\nHARD GATE: call only after explicit current-turn user approval. Local send_enabled must also be true.\nThe transcript is rechecked before input and read back after sending; automatic retry is forbidden.\n",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          },
+          "confirmation_code": {
+            "title": "Confirmation Code",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id",
+          "confirmation_code"
+        ],
+        "title": "kakao_commit_replyArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_commit_replyDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_operation_status",
+      "description": "Return non-content status for one in-memory prepared operation.",
+      "inputSchema": {
+        "properties": {
+          "operation_id": {
+            "title": "Operation Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "operation_id"
+        ],
+        "title": "kakao_operation_statusArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_operation_statusDictOutput",
+        "type": "object"
+      }
+    }
+  ]
+}
