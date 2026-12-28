@@ -179,7 +179,7 @@ fn measure(settings: &Settings, room_id: &str, rounds: u32) -> Result<Value> {
     for _ in 0..rounds {
         for (_, service, times, errors) in &mut editions {
             let started = Instant::now();
-            match service.read_room(room_id, 50) {
+            match service.read_room(room_id, Some(50), None, None) {
                 Ok(result) => {
                     times.push(started.elapsed().as_millis() as u64);
                     results.push(result);

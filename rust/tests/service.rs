@@ -117,7 +117,10 @@ fn first_observe_baselines_without_replay() {
 fn snapshot_waits_for_two_matching_reads_in_one_session() {
     let stable = format!("{SAMPLE}[상대] [오전 10:02] 늦게 렌더된 메시지\n");
     let mut fixture = Fixture::new(json!({}), &[SAMPLE, &stable]);
-    let result = fixture.service.read_room("self-test", 1).unwrap();
+    let result = fixture
+        .service
+        .read_room("self-test", Some(1), None, None)
+        .unwrap();
     assert_eq!(result["messages"][0]["text"], "늦게 렌더된 메시지");
     assert_eq!(
         fixture.script.lock().unwrap().calls,
@@ -129,6 +132,46 @@ fn snapshot_waits_for_two_matching_reads_in_one_session() {
             "exit:테스트방"
         ]
     );
+}
+
+#[test]
+fn read_room_returns_full_transcript_by_default() {
+    let mut transcript = String::from(
+        "[테스트방] [대화상대 2명]\n2026년 8월 19일 수요일\n[상대] [오전 10:00] 이전 날짜\n2026년 8월 20일 목요일\n",
+    );
+    for index in 0..65 {
+        transcript.push_str(&format!("[상대] [오전 10:00] 메시지 {index}\n"));
+    }
+    let mut fixture = Fixture::new(json!({}), &[&transcript]);
+
+    let result = fixture
+        .service
+        .read_room("self-test", None, None, None)
+        .unwrap();
+    let date_filtered = fixture
+        .service
+        .read_room("self-test", None, Some("2026-08-20"), Some("2026-08-20"))
+        .unwrap();
+
+    assert_eq!(result["messages"].as_array().unwrap().len(), 66);
+    assert_eq!(result["messages"][0]["text"], "이전 날짜");
+    assert_eq!(result["messages"][65]["text"], "메시지 64");
+    assert_eq!(date_filtered["messages"].as_array().unwrap().len(), 65);
+    assert_eq!(date_filtered["messages"][0]["date"], "2026-08-20");
+    assert_eq!(date_filtered["date_range"]["start_date"], "2026-08-20");
+}
+
+#[test]
+fn read_room_rejects_reversed_date_range_before_reading() {
+    let mut fixture = Fixture::new(json!({}), &[SAMPLE]);
+
+    let error = fixture
+        .service
+        .read_room("self-test", None, Some("2026-08-21"), Some("2026-08-20"))
+        .unwrap_err();
+
+    assert_eq!(error.code(), "invalid_date_range");
+    assert!(fixture.script.lock().unwrap().calls.is_empty());
 }
 
 #[test]
@@ -176,7 +219,10 @@ fn unknown_and_disabled_rooms_are_refused_before_the_adapter() {
     let rooms = json!({"rooms": [{"id": "off", "title": "꺼진 방", "enabled": false}]});
     let mut fixture = Fixture::new(rooms, &[SAMPLE]);
     for room_id in ["off", "not-allowed"] {
-        let error = fixture.service.read_room(room_id, 10).unwrap_err();
+        let error = fixture
+            .service
+            .read_room(room_id, Some(10), None, None)
+            .unwrap_err();
         assert_eq!(error.code(), "room_not_allowed");
     }
     assert!(fixture.script.lock().unwrap().calls.is_empty());

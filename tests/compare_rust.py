@@ -135,6 +135,13 @@ def scenario(server: Server, state: Path) -> list[tuple[str, dict[str, Any]]]:
         call("kakao_observe_room", room_id=room_id)
     call("kakao_read_room", room_id="self-test", max_messages="2")
     call("kakao_read_room", room_id="self-test", max_messages=-5)
+    call(
+        "kakao_read_room",
+        room_id="self-test",
+        start_date="2026-08-20",
+        end_date="2026-08-20",
+    )
+    call("kakao_read_room", room_id="self-test", start_date="2026-08-21", end_date="2026-08-20")
     append_outside(state)
     call("kakao_observe_room", room_id="self-test")
     call("kakao_observe_room", room_id="schedule")

@@ -10,9 +10,17 @@ class Message:
     time: str
     text: str
     kind: str = "text"
+    date: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        message = asdict(self)
+        return {
+            "date": message["date"],
+            "sender": message["sender"],
+            "time": message["time"],
+            "text": message["text"],
+            "kind": message["kind"],
+        }
 
 
 @dataclass(frozen=True, slots=True)

@@ -73,6 +73,13 @@ impl Arguments {
         };
         value.ok_or_else(|| format!("{key}\n  Input should be a valid integer"))
     }
+
+    fn optional_integer(&self, key: &str) -> ArgumentResult<Option<i64>> {
+        if !self.0.contains_key(key) {
+            return Ok(None);
+        }
+        self.integer(key, 0).map(Some)
+    }
 }
 
 type ToolCall = Box<dyn FnOnce(&mut KakaoService) -> Result<Value> + Send>;
@@ -84,8 +91,17 @@ fn prepare_call(name: &str, arguments: &Arguments) -> ArgumentResult<Option<Tool
         "kakao_allowed_rooms" => Box::new(|service| service.allowed_rooms()),
         "kakao_read_room" => {
             let room_id = arguments.string("room_id")?;
-            let max_messages = arguments.integer("max_messages", 10)?;
-            Box::new(move |service| service.read_room(&room_id, max_messages))
+            let max_messages = arguments.optional_integer("max_messages")?;
+            let start_date = arguments.nullable_string("start_date")?;
+            let end_date = arguments.nullable_string("end_date")?;
+            Box::new(move |service| {
+                service.read_room(
+                    &room_id,
+                    max_messages,
+                    start_date.as_deref(),
+                    end_date.as_deref(),
+                )
+            })
         }
         "kakao_observe_room" => {
             let room_id = arguments.string("room_id")?;

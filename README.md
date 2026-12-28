@@ -136,7 +136,7 @@ MCP 클라이언트의 stdio 서버 설정에서 다음 실행 파일을 등록�
 |---|---|
 | `kakao_health` | 메시지를 읽지 않고 실행 상태와 승인된 출처 별칭을 확인합니다. |
 | `kakao_allowed_rooms` | 허용된 불투명 방 ID만 반환합니다. |
-| `kakao_read_room` | 허용된 방의 제한된 최근 메시지와 fingerprint를 읽습니다. |
+| `kakao_read_room` | 기본적으로 KakaoTalk이 복사해 주는 대화 전체와 fingerprint를 읽습니다. `start_date`, `end_date`에 포함 날짜 범위(`YYYY-MM-DD`)를 지정할 수 있습니다. |
 | `kakao_observe_room` | 기준선을 만들거나 신규 메시지 이벤트를 생성합니다. |
 | `kakao_poll_events` | 로컬에 저장된 신규 이벤트를 가져옵니다. |
 | `kakao_poll_schedule_candidates` | 분석 대기 중인 일정 후보를 가져옵니다. |

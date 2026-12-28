@@ -12,6 +12,7 @@ def test_parse_korean_multiline_and_media() -> None:
     assert snapshot.room_title == "테스트방"
     assert snapshot.member_count == 3
     assert snapshot.messages[0].text == "첫 줄\n둘째 줄"
+    assert snapshot.messages[0].date == "2026-08-20"
     assert snapshot.messages[1].kind == "photo"
 
 
@@ -23,6 +24,7 @@ def test_parse_english_24_hour_and_ampm() -> None:
 """
     snapshot = parse_chat_text(raw)
     assert [message.time for message in snapshot.messages] == ["14:03", "PM 2:04"]
+    assert snapshot.messages[0].date == "2026-08-20"
     assert snapshot.messages[1].kind == "video"
 
 
@@ -45,6 +47,7 @@ def test_headerless_self_chat_requires_explicit_sender_fallback() -> None:
     snapshot = parse_chat_text(raw, fallback_sender="나")
     assert [message.sender for message in snapshot.messages] == ["나", "나"]
     assert [message.time for message in snapshot.messages] == ["", ""]
+    assert [message.date for message in snapshot.messages] == ["2026-08-20", "2026-08-20"]
     assert [message.text for message in snapshot.messages] == [
         "첫 메시지\n둘째 줄",
         "두 번째 메시지",

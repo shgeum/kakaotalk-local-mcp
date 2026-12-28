@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use chrono::NaiveDate;
 use serde_json::{Map, Value, json};
 
 use crate::VERSION;
@@ -16,6 +17,25 @@ use crate::state::StateStore;
 
 const SNAPSHOT_ATTEMPTS: usize = 5;
 const VIP_CATEGORY: &str = "vip_professor";
+
+fn parse_date_bound(value: Option<&str>, field: &str) -> Result<Option<NaiveDate>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| {
+        Error::new(
+            "invalid_date_range",
+            format!("{field} must be a valid date in YYYY-MM-DD format"),
+        )
+    })?;
+    if date.format("%Y-%m-%d").to_string() != value {
+        return Err(Error::new(
+            "invalid_date_range",
+            format!("{field} must be a valid date in YYYY-MM-DD format"),
+        ));
+    }
+    Ok(Some(date))
+}
 
 fn ok(fields: Map<String, Value>) -> Value {
     let mut result = Map::from_iter([("ok".to_owned(), json!(true))]);
@@ -182,17 +202,53 @@ impl KakaoService {
         Ok(json!({"ok": true, "rooms": rooms, "send_enabled": false}))
     }
 
-    pub fn read_room(&mut self, room_id: &str, max_messages: i64) -> Result<Value> {
+    pub fn read_room(
+        &mut self,
+        room_id: &str,
+        max_messages: Option<i64>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+    ) -> Result<Value> {
         let room = self.room(room_id)?;
+        let start = parse_date_bound(start_date, "start_date")?;
+        let end = parse_date_bound(end_date, "end_date")?;
+        if start.zip(end).is_some_and(|(start, end)| start > end) {
+            return Err(Error::new(
+                "invalid_date_range",
+                "start_date must be on or before end_date",
+            ));
+        }
         let (snapshot, fingerprint) = self.snapshot(&room)?;
-        let limit = max_messages.clamp(1, 50) as usize;
-        let start = snapshot.messages.len().saturating_sub(limit);
+        let mut messages: Vec<&Message> = snapshot
+            .messages
+            .iter()
+            .filter(|message| {
+                if start.is_none() && end.is_none() {
+                    return true;
+                }
+                let Some(date) = message
+                    .date
+                    .as_deref()
+                    .and_then(|value| NaiveDate::parse_from_str(value, "%Y-%m-%d").ok())
+                else {
+                    return false;
+                };
+                start.is_none_or(|bound| date >= bound) && end.is_none_or(|bound| date <= bound)
+            })
+            .collect();
+        if let Some(limit) = max_messages {
+            let first = messages
+                .len()
+                .saturating_sub(usize::try_from(limit.max(1)).unwrap_or(usize::MAX));
+            messages = messages.split_off(first);
+        }
         Ok(json!({
             "ok": true,
             "room_id": room_id,
             "fingerprint": fingerprint,
             "member_count": snapshot.member_count,
-            "messages": &snapshot.messages[start..],
+            "date_range": {"start_date": start_date, "end_date": end_date},
+            "messages": messages,
         }))
     }
 

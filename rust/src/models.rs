@@ -2,6 +2,7 @@ use serde::Serialize;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Message {
+    pub date: Option<String>,
     pub sender: String,
     pub time: String,
     pub text: String,
@@ -15,6 +16,7 @@ impl Message {
         text: impl Into<String>,
     ) -> Self {
         Self {
+            date: None,
             sender: sender.into(),
             time: time.into(),
             text: text.into(),

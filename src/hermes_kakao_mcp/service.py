@@ -3,7 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from collections import Counter
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from . import __version__
@@ -132,16 +132,59 @@ class KakaoService:
         ]
         return {"ok": True, "rooms": rooms, "send_enabled": self.settings.send_enabled}
 
-    def read_room(self, room_id: str, max_messages: int = 10) -> dict[str, Any]:
+    def read_room(
+        self,
+        room_id: str,
+        max_messages: int | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, Any]:
         room = self._room(room_id)
-        max_messages = max(1, min(max_messages, 50))
+        def parse_bound(value: str | None, field: str) -> date | None:
+            if value is None:
+                return None
+            try:
+                parsed = date.fromisoformat(value)
+            except ValueError as exc:
+                raise KakaoBridgeError(
+                    "invalid_date_range",
+                    f"{field} must be a valid date in YYYY-MM-DD format",
+                ) from exc
+            if parsed.isoformat() != value:
+                raise KakaoBridgeError(
+                    "invalid_date_range",
+                    f"{field} must be a valid date in YYYY-MM-DD format",
+                )
+            return parsed
+
+        start = parse_bound(start_date, "start_date")
+        end = parse_bound(end_date, "end_date")
+        if start is not None and end is not None and start > end:
+            raise KakaoBridgeError(
+                "invalid_date_range", "start_date must be on or before end_date"
+            )
         snapshot, fingerprint = self._snapshot(room)
+        messages = snapshot.messages
+        if start is not None or end is not None:
+            messages = tuple(
+                message
+                for message in messages
+                if message.date is not None
+                and (start is None or message.date >= start.isoformat())
+                and (end is None or message.date <= end.isoformat())
+            )
+        messages = (
+            messages
+            if max_messages is None
+            else messages[-max(1, max_messages) :]
+        )
         return {
             "ok": True,
             "room_id": room_id,
             "fingerprint": fingerprint,
             "member_count": snapshot.member_count,
-            "messages": [message.to_dict() for message in snapshot.messages[-max_messages:]],
+            "date_range": {"start_date": start_date, "end_date": end_date},
+            "messages": [message.to_dict() for message in messages],
         }
 
     @staticmethod

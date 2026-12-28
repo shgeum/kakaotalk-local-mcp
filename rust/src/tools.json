@@ -30,7 +30,7 @@
     },
     {
       "name": "kakao_read_room",
-      "description": "Read up to 50 recent messages from one exact allowlisted room.\n\nOn Windows a closed room is searched and opened through the visible KakaoTalk UI,\ntitle-verified, and closed after the stable read. The previous foreground and text\nclipboard are restored. Non-text clipboards fail closed without mutation.\n",
+      "description": "Read all messages available from one exact allowlisted room by default.\n\nstart_date and end_date are optional inclusive YYYY-MM-DD bounds. Messages without a recognized\ndate are omitted when a date bound is used. Set max_messages only for an explicit output cap.\nKakaoTalk can return only messages available in its copied transcript.\n\nOn Windows a closed room is searched and opened through the visible KakaoTalk UI,\ntitle-verified, and closed after the stable read. The previous foreground and text\nclipboard are restored. Non-text clipboards fail closed without mutation.\n",
       "inputSchema": {
         "properties": {
           "room_id": {
@@ -38,9 +38,28 @@
             "type": "string"
           },
           "max_messages": {
-            "default": 10,
-            "title": "Max Messages",
-            "type": "integer"
+            "anyOf": [
+              {"type": "integer"},
+              {"type": "null"}
+            ],
+            "default": null,
+            "title": "Max Messages"
+          },
+          "start_date": {
+            "anyOf": [
+              {"type": "string"},
+              {"type": "null"}
+            ],
+            "default": null,
+            "title": "Start Date"
+          },
+          "end_date": {
+            "anyOf": [
+              {"type": "string"},
+              {"type": "null"}
+            ],
+            "default": null,
+            "title": "End Date"
           }
         },
         "required": [

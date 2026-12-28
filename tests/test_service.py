@@ -5,7 +5,7 @@ import pytest
 from conftest import make_service, make_settings
 
 from hermes_kakao_mcp.adapters.mock import MockKakaoAdapter
-from hermes_kakao_mcp.errors import AdapterError, ApprovalError, ConflictError
+from hermes_kakao_mcp.errors import AdapterError, ApprovalError, ConflictError, KakaoBridgeError
 from hermes_kakao_mcp.service import KakaoService
 
 
@@ -36,6 +36,46 @@ def test_self_chat_headerless_transcript_baselines_without_events(tmp_path) -> N
     observed = service.observe_room("self-test")
     assert observed["baseline"] is True
     assert observed["eligible_new_count"] == 0
+
+
+def test_read_room_returns_all_messages_by_default_and_honors_explicit_cap(tmp_path) -> None:
+    transcript = (
+        "[테스트방] [대화상대 2명]\n2026년 8월 19일 수요일\n"
+        "[상대] [오전 10:00] 이전 날짜\n2026년 8월 20일 목요일\n"
+        + "".join(
+            f"[상대] [오전 10:00] 메시지 {index}\n" for index in range(65)
+        )
+    )
+    settings = make_settings(tmp_path)
+    adapter = MockKakaoAdapter({"테스트방": transcript})
+    service = KakaoService(settings, adapter)
+
+    full = service.read_room("self-test")
+    capped = service.read_room("self-test", max_messages=2)
+    date_filtered = service.read_room(
+        "self-test", start_date="2026-08-20", end_date="2026-08-20"
+    )
+
+    assert len(full["messages"]) == 66
+    assert full["messages"][0]["text"] == "이전 날짜"
+    assert full["messages"][-1]["text"] == "메시지 64"
+    assert [message["text"] for message in capped["messages"]] == ["메시지 63", "메시지 64"]
+    assert len(date_filtered["messages"]) == 65
+    assert date_filtered["messages"][0]["date"] == "2026-08-20"
+    assert date_filtered["date_range"]["start_date"] == "2026-08-20"
+
+
+def test_read_room_rejects_invalid_date_range_before_reading(tmp_path) -> None:
+    class NoReadAdapter(MockKakaoAdapter):
+        def read_raw(self, exact_room_title: str) -> str:
+            raise AssertionError("The adapter should not be used for an invalid date range")
+
+    settings = make_settings(tmp_path)
+    service = KakaoService(settings, NoReadAdapter(settings.mock_transcripts))
+
+    with pytest.raises(KakaoBridgeError, match="on or before"):
+        service.read_room("self-test", start_date="2026-08-21", end_date="2026-08-20")
+
 
 
 def test_snapshot_requires_two_consecutive_matching_fingerprints(tmp_path) -> None:
