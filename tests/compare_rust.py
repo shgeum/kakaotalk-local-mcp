@@ -5,6 +5,7 @@ Run: python tests/compare_rust.py rust/target/release/hermes-kakao-mcp
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -105,6 +106,12 @@ def append_outside(state: Path) -> None:
                 (json.dumps(json.loads(stored)[:-1] if room_id == "schedule" else []), room_id),
             )
     connection.close()
+
+
+def listed_tools(server: Server) -> list[dict[str, Any]]:
+    """Python before 3.13 keeps docstring indentation in the descriptions."""
+    tools = server.request("tools/list", {})["tools"]
+    return [{**tool, "description": inspect.cleandoc(tool["description"])} for tool in tools]
 
 
 def scenario(server: Server, state: Path) -> list[tuple[str, dict[str, Any]]]:
@@ -229,7 +236,7 @@ def main() -> int:
             states[edition] = root / "state" / "test.sqlite3"
             server = Server(command, config)
             listings[edition] = (
-                server.request("tools/list", {})["tools"],
+                listed_tools(server),
                 server.initialized["instructions"],
                 server.initialized["protocolVersion"],
             )
