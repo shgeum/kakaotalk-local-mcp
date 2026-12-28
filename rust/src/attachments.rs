@@ -26,6 +26,7 @@ const RETRY_MINUTES: [f64; 5] = [1.0, 5.0, 30.0, 120.0, 720.0];
 /// Recognition finds a few stray characters in photos that hold no text.
 const MIN_PHOTO_LETTERS: usize = 6;
 
+#[cfg_attr(not(windows), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Download {
     /// Worth another try: no connection, or trouble on the server.
