@@ -77,6 +77,19 @@ const SCHEMA: &str = "
         created_at REAL NOT NULL,
         UNIQUE (room_id, source_hash, log_id)
     );
+    CREATE TABLE IF NOT EXISTS backend_attachments (
+        room_id TEXT NOT NULL,
+        source_hash TEXT NOT NULL,
+        log_id INTEGER NOT NULL,
+        sender_role TEXT NOT NULL,
+        sent_at INTEGER NOT NULL,
+        name TEXT,
+        urls_json TEXT NOT NULL,
+        tries INTEGER NOT NULL DEFAULT 0,
+        next_try_at REAL NOT NULL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY (room_id, source_hash, log_id)
+    );
     CREATE TABLE IF NOT EXISTS commits (
         operation_hash TEXT PRIMARY KEY,
         idempotency_hash TEXT NOT NULL UNIQUE,
@@ -177,6 +190,13 @@ fn find_candidate(connection: &Connection, candidate_id: &str) -> Result<Map<Str
 /// Room state keeps only hashes. Event payload text is retained for the configured
 /// short window and then purged. So are the new messages of rooms the owner listed in
 /// `handoff_room_ids`; no other transcript text is persisted.
+pub struct PendingAttachment {
+    row: i64,
+    pub name: Option<String>,
+    pub urls: Vec<String>,
+    pub tries: u32,
+}
+
 pub struct StateStore {
     connection: Connection,
 }
@@ -393,10 +413,28 @@ impl StateStore {
                     record.log_id,
                     record.sender,
                     record.sent_at,
-                    record.text,
+                    record.handoff_text(),
                     now
                 ],
             )?;
+            if let Some(attachment) = &record.attachment {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO backend_attachments(
+                         room_id, source_hash, log_id, sender_role, sent_at, name, urls_json,
+                         next_try_at, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                    params![
+                        room_id,
+                        source_hash,
+                        record.log_id,
+                        record.sender,
+                        record.sent_at,
+                        attachment.name,
+                        json!(attachment.urls).to_string(),
+                        now
+                    ],
+                )?;
+            }
         }
         let updated = transaction.execute(
             "UPDATE backend_room_state SET last_log_id = ?, observed_at = ?
@@ -430,6 +468,80 @@ impl StateStore {
             "DELETE FROM backend_messages
              WHERE created_at < ? OR room_id NOT IN (SELECT value FROM json_each(?))",
             params![cutoff, json!(handoff_room_ids).to_string()],
+        )?)
+    }
+
+    /// The oldest attachment whose time to be read has come.
+    pub fn due_attachment(&self, now: f64) -> Result<Option<PendingAttachment>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT rowid, name, urls_json, tries FROM backend_attachments
+                 WHERE next_try_at <= ? ORDER BY next_try_at, log_id LIMIT 1",
+                [now],
+                |row| {
+                    Ok(PendingAttachment {
+                        row: row.get(0)?,
+                        name: row.get(1)?,
+                        urls: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default(),
+                        tries: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn postpone_attachment(&self, attachment: &PendingAttachment, until: f64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE backend_attachments SET tries = tries + 1, next_try_at = ? WHERE rowid = ?",
+            params![until, attachment.row],
+        )?;
+        Ok(())
+    }
+
+    /// Hand over the text found in an attachment, if any, and forget where the attachment was.
+    ///
+    /// The text gets the id of its message with a minus sign, which KakaoTalk never uses.
+    pub fn finish_attachment(
+        &mut self,
+        attachment: &PendingAttachment,
+        text: Option<&str>,
+    ) -> Result<()> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(text) = text {
+            transaction.execute(
+                "INSERT OR IGNORE INTO backend_messages(
+                     room_id, source_hash, log_id, sender_role, sent_at, text, created_at
+                 ) SELECT room_id, source_hash, -log_id, sender_role, sent_at, ?, ?
+                   FROM backend_attachments WHERE rowid = ?",
+                params![text, unix_time(), attachment.row],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM backend_attachments WHERE rowid = ?",
+            [attachment.row],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn backend_message_texts(&self) -> Result<Vec<(i64, String)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT log_id, text FROM backend_messages ORDER BY seq")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn purge_attachments(&self, room_ids: &[String], retention_minutes: i64) -> Result<usize> {
+        let cutoff = unix_time() - retention_minutes as f64 * 60.0;
+        Ok(self.connection.execute(
+            "DELETE FROM backend_attachments
+             WHERE created_at < ? OR room_id NOT IN (SELECT value FROM json_each(?))",
+            params![cutoff, json!(room_ids).to_string()],
         )?)
     }
 
@@ -968,6 +1080,8 @@ mod tests {
             sent_at: 1_700_000_000 + log_id,
             text: text.to_owned(),
             is_text: true,
+            is_cut: false,
+            attachment: None,
         }
     }
 

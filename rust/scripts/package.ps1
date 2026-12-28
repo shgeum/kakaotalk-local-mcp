@@ -44,6 +44,9 @@ try {
         "$($Matches[1]) $($Matches[2])"
     } | Sort-Object -Unique
 
+    # Exact versions, so that an update is reviewed again.
+    $WithoutFile = "adobe-cmap-parser 0.4.1", "pdf-extract 0.12.1", "type1-encoding-parser 0.1.1"
+
     $Notices = [Text.StringBuilder]::new()
     [void]$Notices.AppendLine("Windows dependencies ($Target) - $($Compiler[0])")
     [void]$Notices.AppendLine("For the Rust standard library see COPYRIGHT-library.html.")
@@ -55,7 +58,9 @@ try {
         $Files = Get-ChildItem -LiteralPath $Root -File | Where-Object {
             $_.Name -match '^(LICENSE|LICENCE|COPYRIGHT|COPYING|NOTICE|UNLICENSE)([._-]|$)'
         } | Sort-Object Name
-        if (-not ($Files.Name -match '^(LICEN[CS]E|COPYING|UNLICENSE)') -or -not $Package.license) {
+        if (-not $Files -and $Id -cin $WithoutFile -and $Package.license -ceq "MIT") {
+            $Files = Get-Item -LiteralPath (Join-Path $PSScriptRoot "licenses-mit.txt")
+        } elseif (-not ($Files.Name -match '^(LICEN[CS]E|COPYING|UNLICENSE)') -or -not $Package.license) {
             throw "Review missing license information for $Id."
         }
         [void]$Notices.AppendLine("`n===== $Id ($($Package.license)) =====")

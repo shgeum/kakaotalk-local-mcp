@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::adapters::win32::{Timing, native_adapter};
+use crate::attachments;
 use crate::backend_v2::{BackendRecord, EphemeralV2Collector, OTHER_SENDER};
 use crate::config::Settings;
 use crate::errors::{Error, Result};
@@ -155,6 +156,16 @@ impl BackendIngestionRunner<'_> {
             });
             candidates.push((candidate_id, source_fingerprint, payload));
         }
+        let mut records = records;
+        if !backend
+            .attachment_text_room_ids
+            .iter()
+            .any(|id| id == room_id)
+        {
+            for record in &mut records {
+                record.attachment = None;
+            }
+        }
         let created = self.state.commit_backend_batch(
             room_id,
             &source_hash,
@@ -198,6 +209,10 @@ fn purge_handoff(settings: &Settings, state: &StateStore) -> Result<()> {
     if let Some(backend) = &settings.backend_collector {
         state
             .purge_backend_messages(&backend.handoff_room_ids, backend.handoff_retention_minutes)?;
+        state.purge_attachments(
+            &backend.attachment_text_room_ids,
+            backend.handoff_retention_minutes,
+        )?;
     }
     Ok(())
 }
@@ -261,6 +276,8 @@ pub fn run(
     let mut collector = EphemeralV2Collector::new(settings.clone());
     let mut state = StateStore::open(&settings.state_path)?;
     let mut all_ok = true;
+    let _reader = (!once && !backend.attachment_text_room_ids.is_empty())
+        .then(|| attachments::Reader::start(settings.state_path.clone()));
 
     loop {
         if stop.requested() {
@@ -340,8 +357,11 @@ pub fn run(
             "schedule_candidate_count": candidate_count,
             "send_enabled": false,
             "auto_reply_enabled": settings.auto_reply_enabled,
+            "attachment_text_room_count": backend.attachment_text_room_ids.len(),
+            "photo_text_available": crate::extract::photo_text_available(),
         }));
         if once {
+            attachments::read_due(&mut state, stop)?;
             return Ok(true);
         }
 
@@ -455,6 +475,8 @@ mod tests {
                 sent_at: 1_700_000_000,
                 text: format!("메시지 {log_id}"),
                 is_text: true,
+                is_cut: false,
+                attachment: None,
             })
             .collect::<Vec<_>>();
         let ids = |records: &[BackendRecord]| {
@@ -480,6 +502,8 @@ mod tests {
                 sent_at: 1_700_000_000 + index,
                 text: format!("메시지 {index}"),
                 is_text: true,
+                is_cut: false,
+                attachment: None,
             })
             .collect::<Vec<_>>();
         let context = candidate_context(&records, 5);

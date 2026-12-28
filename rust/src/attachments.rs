@@ -1,0 +1,379 @@
+//! Finds the text in photos and files that were sent to a chosen room.
+//!
+//! An attachment is downloaded from KakaoTalk's own server into memory only and read by a
+//! helper process on this computer. Neither the file nor its text goes anywhere else, and
+//! the file is never written to disk.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::errors::{Error, Result};
+use crate::extract;
+use crate::state::{PendingAttachment, StateStore};
+use crate::watcher::Stop;
+
+const HOSTS: [&str; 2] = ["talk.kakaocdn.net", "dn.talk.kakao.com"];
+const MAX_BYTES: u64 = 50 * 1024 * 1024;
+const DOWNLOAD_LIMIT: Duration = Duration::from_secs(90);
+/// Recognizing the text of a long scan takes about a second for each page.
+const READ_LIMIT: Duration = Duration::from_secs(120);
+const IDLE: Duration = Duration::from_secs(3);
+/// Minutes to wait after each failed download. After the last one it is given up.
+const RETRY_MINUTES: [f64; 5] = [1.0, 5.0, 30.0, 120.0, 720.0];
+/// Recognition finds a few stray characters in photos that hold no text.
+const MIN_PHOTO_LETTERS: usize = 6;
+
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Download {
+    /// Worth another try: no connection, or trouble on the server.
+    Later,
+    /// Expired, too large, or not on KakaoTalk's server.
+    Never,
+}
+
+/// Reads attachments beside the watcher, so that a slow file does not hold up messages.
+pub struct Reader(Arc<Stop>);
+
+impl Reader {
+    pub fn start(state_path: PathBuf) -> Self {
+        let stop = Arc::new(Stop::default());
+        let signal = Arc::clone(&stop);
+        std::thread::spawn(move || {
+            while !signal.requested() {
+                // A locked or missing database is tried again like an empty queue.
+                let _ = StateStore::open(&state_path)
+                    .and_then(|mut state| read_while_running(&mut state, &signal));
+                signal.wait(IDLE);
+            }
+        });
+        Self(stop)
+    }
+}
+
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.0.request();
+    }
+}
+
+fn read_while_running(state: &mut StateStore, stop: &Stop) -> Result<()> {
+    loop {
+        read_due(state, stop)?;
+        if stop.wait(IDLE) {
+            return Ok(());
+        }
+    }
+}
+
+/// Reads every attachment whose time has come.
+pub fn read_due(state: &mut StateStore, stop: &Stop) -> Result<()> {
+    let program = std::env::current_exe()?;
+    while !stop.requested()
+        && step(state, now(), &download, &|name, bytes| {
+            read_in_helper(&program, name, bytes, stop)
+        })?
+    {}
+    Ok(())
+}
+
+fn now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
+}
+
+/// Handles one attachment. False when none is due.
+fn step(
+    state: &mut StateStore,
+    now: f64,
+    download: &dyn Fn(&str) -> std::result::Result<Vec<u8>, Download>,
+    read: &dyn Fn(&str, &[u8]) -> Result<String>,
+) -> Result<bool> {
+    let Some(attachment) = state.due_attachment(now)? else {
+        return Ok(false);
+    };
+    let name = attachment.name.as_deref().unwrap_or("photo.jpg");
+    if !extract::supported(name) {
+        state.finish_attachment(&attachment, None)?;
+        return Ok(true);
+    }
+    let mut texts = Vec::new();
+    for url in &attachment.urls {
+        match download(url) {
+            Ok(bytes) => texts.push(read(name, &bytes).ok()),
+            Err(Download::Never) => texts.push(None),
+            Err(Download::Later) => {
+                match RETRY_MINUTES.get(attachment.tries as usize) {
+                    Some(minutes) => {
+                        state.postpone_attachment(&attachment, now + minutes * 60.0)?;
+                    }
+                    None => state.finish_attachment(&attachment, unread(&attachment).as_deref())?,
+                }
+                return Ok(true);
+            }
+        }
+    }
+    state.finish_attachment(&attachment, message(&attachment, &texts).as_deref())?;
+    Ok(true)
+}
+
+/// What to hand over. A file that could not be read says so. A photo without text says nothing.
+fn message(attachment: &PendingAttachment, texts: &[Option<String>]) -> Option<String> {
+    if let Some(name) = &attachment.name {
+        return match texts {
+            [Some(text)] if !text.trim().is_empty() => Some(format!("[파일 내용] {name}\n{text}")),
+            _ => unread(attachment),
+        };
+    }
+    let parts = texts
+        .iter()
+        .enumerate()
+        .filter_map(|(index, text)| {
+            let text = text.as_deref()?.trim();
+            let letters = text.chars().filter(|c| c.is_alphanumeric()).count();
+            (letters >= MIN_PHOTO_LETTERS).then(|| match texts.len() {
+                1 => text.to_owned(),
+                _ => format!("({}번째 사진)\n{text}", index + 1),
+            })
+        })
+        .collect::<Vec<_>>();
+    (!parts.is_empty()).then(|| format!("[사진 속 글]\n{}", parts.join("\n\n")))
+}
+
+fn unread(attachment: &PendingAttachment) -> Option<String> {
+    let name = attachment.name.as_ref()?;
+    Some(format!(
+        "[파일 내용] {name}\n(내용을 읽지 못했습니다. 카카오톡에서 직접 확인해야 합니다)"
+    ))
+}
+
+/// The address comes with the message, so it could point anywhere.
+fn on_kakao_server(url: &str) -> bool {
+    url.strip_prefix("https://")
+        .and_then(|rest| rest.split_once('/'))
+        .is_some_and(|(host, _)| HOSTS.contains(&host))
+}
+
+#[cfg(windows)]
+fn download(url: &str) -> std::result::Result<Vec<u8>, Download> {
+    use ureq::tls::{TlsConfig, TlsProvider};
+
+    if !on_kakao_server(url) {
+        return Err(Download::Never);
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(DOWNLOAD_LIMIT))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .proxy(None)
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .build(),
+        )
+        .build()
+        .into();
+    let mut response = agent.get(url).call().map_err(|_| Download::Later)?;
+    match response.status().as_u16() {
+        200 => {}
+        408 | 429 | 500.. => return Err(Download::Later),
+        _ => return Err(Download::Never),
+    }
+    if response.body().content_length() > Some(MAX_BYTES) {
+        return Err(Download::Never);
+    }
+    match response
+        .body_mut()
+        .with_config()
+        .limit(MAX_BYTES)
+        .read_to_vec()
+    {
+        Ok(bytes) => Ok(bytes),
+        Err(ureq::Error::BodyExceedsLimit(_)) => Err(Download::Never),
+        Err(_) => Err(Download::Later),
+    }
+}
+
+#[cfg(not(windows))]
+fn download(_: &str) -> std::result::Result<Vec<u8>, Download> {
+    let _ = (on_kakao_server, MAX_BYTES, DOWNLOAD_LIMIT);
+    Err(Download::Never)
+}
+
+/// Runs `program extract-text <extension>` with the file as its input.
+pub fn read_in_helper(program: &Path, name: &str, bytes: &[u8], stop: &Stop) -> Result<String> {
+    let failed = |message: &str| Error::new("attachment_unreadable", message);
+    let extension = name.rsplit('.').next().unwrap_or_default();
+    let mut command = Command::new(program);
+    command
+        .args(["extract-text", extension])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
+        command.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
+    }
+    let mut child = command.spawn()?;
+    let (mut input, mut output) = (
+        child.stdin.take().expect("piped"),
+        child.stdout.take().expect("piped"),
+    );
+    std::thread::scope(|scope| {
+        // Both ends close when the helper is gone, so neither thread outlives it.
+        scope.spawn(move || {
+            let _ = input.write_all(bytes);
+        });
+        let text = scope.spawn(move || {
+            let mut text = String::new();
+            output.read_to_string(&mut text).map(|_| text)
+        });
+        let deadline = Instant::now() + READ_LIMIT;
+        let finished = loop {
+            if let Some(status) = child.try_wait()? {
+                break status.success();
+            }
+            if Instant::now() >= deadline || stop.wait(Duration::from_millis(50)) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        };
+        match text.join() {
+            Ok(Ok(text)) if finished => Ok(text),
+            _ => Err(failed("The helper could not read the file")),
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend_v2::{Attachment, BackendRecord};
+
+    fn queued(name: Option<&str>, urls: &[&str]) -> (tempfile::TempDir, StateStore) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = StateStore::open(&directory.path().join("state.sqlite3")).unwrap();
+        let hash = "a".repeat(64);
+        state.ensure_backend_cursor("room", &hash, 1).unwrap();
+        let record = BackendRecord {
+            log_id: 5,
+            sender: "other",
+            sent_at: 1_700_000_000,
+            text: "[파일]".to_owned(),
+            is_text: false,
+            is_cut: false,
+            attachment: Some(Attachment {
+                name: name.map(str::to_owned),
+                urls: urls.iter().map(|url| (*url).to_owned()).collect(),
+            }),
+        };
+        state
+            .commit_backend_batch("room", &hash, 1, 5, &[], &[record])
+            .unwrap();
+        (directory, state)
+    }
+
+    fn texts(state: &StateStore) -> Vec<(i64, String)> {
+        state.backend_message_texts().unwrap()
+    }
+
+    #[test]
+    fn text_from_a_file_follows_its_message() {
+        let (_directory, mut state) = queued(Some("견적서.docx"), &["u"]);
+        let read = |name: &str, bytes: &[u8]| {
+            assert_eq!((name, bytes), ("견적서.docx", b"file".as_slice()));
+            Ok("합계 100원".to_owned())
+        };
+        assert!(step(&mut state, now(), &|_| Ok(b"file".to_vec()), &read).unwrap());
+        assert_eq!(
+            texts(&state),
+            [
+                (5, "[파일]".to_owned()),
+                (-5, "[파일 내용] 견적서.docx\n합계 100원".to_owned())
+            ]
+        );
+        assert!(!step(&mut state, now(), &|_| unreachable!(), &read).unwrap());
+    }
+
+    #[test]
+    fn only_photos_with_text_are_handed_over() {
+        let (_directory, mut state) = queued(None, &["1", "2", "3"]);
+        let read = |_: &str, bytes: &[u8]| {
+            Ok(match bytes {
+                b"1" => "금요일까지 회신 부탁드립니다",
+                b"2" => "- ㅇ",
+                _ => "두 번째로 글이 있는 사진",
+            }
+            .to_owned())
+        };
+        step(&mut state, now(), &|url| Ok(url.into()), &read).unwrap();
+        assert_eq!(
+            texts(&state)[1].1,
+            "[사진 속 글]\n(1번째 사진)\n금요일까지 회신 부탁드립니다\n\n(3번째 사진)\n두 번째로 글이 있는 사진"
+        );
+
+        let (_directory, mut state) = queued(None, &["2"]);
+        step(&mut state, now(), &|url| Ok(url.into()), &read).unwrap();
+        assert_eq!(texts(&state).len(), 1);
+    }
+
+    #[test]
+    fn a_failed_download_is_tried_again_and_then_given_up() {
+        let (_directory, mut state) = queued(Some("a.pdf"), &["u"]);
+        let read = |_: &str, _: &[u8]| -> Result<String> { unreachable!() };
+        let mut at = now();
+        for minutes in RETRY_MINUTES {
+            assert!(step(&mut state, at, &|_| Err(Download::Later), &read).unwrap());
+            assert!(!step(&mut state, at, &|_| unreachable!(), &read).unwrap());
+            assert_eq!(texts(&state).len(), 1);
+            at += minutes * 60.0;
+        }
+        step(&mut state, at, &|_| Err(Download::Later), &read).unwrap();
+        assert!(texts(&state)[1].1.contains("읽지 못했습니다"));
+        assert!(!step(&mut state, at * 2.0, &|_| unreachable!(), &read).unwrap());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_says_so_and_a_design_file_is_not_downloaded() {
+        let (_directory, mut state) = queued(Some("a.pdf"), &["u"]);
+        let broken = |_: &str, _: &[u8]| Err(Error::new("attachment_unreadable", ""));
+        step(&mut state, now(), &|_| Ok(Vec::new()), &broken).unwrap();
+        assert!(texts(&state)[1].1.starts_with("[파일 내용] a.pdf\n(내용을"));
+
+        let (_directory, mut state) = queued(Some("시안.psd"), &["u"]);
+        assert!(step(&mut state, now(), &|_| unreachable!(), &broken).unwrap());
+        assert_eq!(texts(&state).len(), 1);
+    }
+
+    #[test]
+    fn attachments_of_a_room_that_is_no_longer_chosen_are_forgotten() {
+        let (_directory, state) = queued(Some("a.pdf"), &["u"]);
+        assert_eq!(state.purge_attachments(&["room".into()], 60).unwrap(), 0);
+        assert_eq!(state.purge_attachments(&[], 60).unwrap(), 1);
+        assert!(state.due_attachment(now()).unwrap().is_none());
+    }
+
+    #[test]
+    fn only_kakaotalk_addresses_are_downloaded() {
+        assert!(on_kakao_server("https://talk.kakaocdn.net/dna/a/b.jpg?x=1"));
+        for url in [
+            "http://talk.kakaocdn.net/a",
+            "https://talk.kakaocdn.net.example.com/a",
+            "https://talk.kakaocdn.net@example.com/a",
+            "https://talk.kakaocdn.net:8443/a",
+            "https://127.0.0.1/a",
+            "file:///c:/a",
+        ] {
+            assert!(!on_kakao_server(url), "{url}");
+        }
+    }
+}

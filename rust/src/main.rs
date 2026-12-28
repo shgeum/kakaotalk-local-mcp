@@ -1,3 +1,4 @@
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -39,6 +40,9 @@ enum Command {
         #[arg(long)]
         once: bool,
     },
+    /// Read a file from standard input and print the text in it. The watcher runs this
+    #[command(hide = true)]
+    ExtractText { extension: String },
     /// Validate config without reading KakaoTalk
     ValidateConfig,
     /// Run stdio MCP server
@@ -234,9 +238,10 @@ fn report(command: Command, config: Option<&Path>) -> Result<Value> {
         } => adopt(&settings, &room_id, &my_name, self_chat),
         Command::DiscoverAllRooms { apply } => discover(settings, apply),
         Command::MeasureRoom { room_id, rounds } => measure(&settings, &room_id, rounds),
-        Command::Serve | Command::Watch { .. } | Command::BackendWatch { .. } => {
-            unreachable!("handled in main")
-        }
+        Command::Serve
+        | Command::Watch { .. }
+        | Command::BackendWatch { .. }
+        | Command::ExtractText { .. } => unreachable!("handled in main"),
     }
 }
 
@@ -286,6 +291,19 @@ fn run_backend_watch_command(config: Option<&Path>, once: bool) -> Result<ExitCo
     })
 }
 
+fn extract_text(extension: &str) -> ExitCode {
+    let mut bytes = Vec::new();
+    let text = std::io::stdin()
+        .lock()
+        .read_to_end(&mut bytes)
+        .map_err(Into::into)
+        .and_then(|_| hermes_kakao_mcp::extract::text(&format!("file.{extension}"), &bytes));
+    match text {
+        Ok(text) if std::io::stdout().write_all(text.as_bytes()).is_ok() => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -300,6 +318,7 @@ fn main() -> ExitCode {
         Command::BackendWatch { once } => {
             finish(run_backend_watch_command(cli.config.as_deref(), once))
         }
+        Command::ExtractText { extension } => extract_text(&extension),
         command => finish(report(command, cli.config.as_deref()).map(|value| {
             print_json(value);
             ExitCode::SUCCESS
