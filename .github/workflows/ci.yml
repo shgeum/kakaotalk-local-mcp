@@ -27,3 +27,59 @@ jobs:
         run: ruff check .
       - name: Tests
         run: pytest
+
+  rust:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: rust
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Native clipboard round trip on the disposable Windows runner
+        if: runner.os == 'Windows'
+        run: cargo test --locked --lib clipboard_text_round_trips -- --ignored
+      - name: Release build
+        if: runner.os != 'Windows'
+        run: cargo build --locked --release
+      - name: Build and assemble the Windows release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup component add rust-docs
+          ./scripts/package.ps1
+      - name: Compare with the Python edition
+        shell: bash
+        run: |
+          python -m pip install -e ..
+          bin=target/release/hermes-kakao-mcp
+          if [ "$RUNNER_OS" = Windows ]; then bin="$bin.exe"; fi
+          python ../tests/compare_rust.py "$bin"
+      - name: Install and uninstall (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ..\tests\test_install.ps1 release
+      - name: Install and uninstall (PowerShell 7)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ..\tests\test_install.ps1 release
+      - name: Upload the Windows release
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-kakao-mcp-windows
+          path: rust/release/
+          if-no-files-found: error

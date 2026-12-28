@@ -26,3 +26,6 @@ logs/
 credentials*.json
 token*.json
 .hermes/
+
+rust/target/
+rust/release/
