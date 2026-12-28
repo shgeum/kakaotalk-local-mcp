@@ -30,6 +30,17 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\hermes-kakao-mcp\uninstall.ps1"
 ```
 
+## 방 추가하기
+
+추가할 방만 별도 창으로 열어 둔 채 실행합니다. `--room-id`는 MCP에서 부를 별칭이고, 영문 소문자로 시작하는 이름을 권장합니다. 실행한 뒤 MCP 클라이언트를 다시 시작합니다.
+
+```powershell
+$dir = "$env:LOCALAPPDATA\hermes-kakao-mcp"
+& "$dir\hermes-kakao-mcp.exe" --config "$dir\config.json" adopt-open-room --room-id family
+```
+
+새 메시지 감시도 쓰려면 카카오톡에 보이는 내 이름을 `--my-name`으로 함께 적습니다. `-UseConfig`로 설치했다면 `--config`에 그 파일의 경로를 적습니다.
+
 ## Python 버전의 DB 감시와 함께 쓰기
 
 채팅방 읽기와 MCP 서버는 Rust exe가, DB 감시는 Python 버전이 맡습니다. 두 프로그램이 같은 `config.json`과 상태 DB를 씁니다.
