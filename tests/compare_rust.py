@@ -30,8 +30,6 @@ TRANSCRIPTS = {
 }
 CONFIG = {
     "adapter": "mock",
-    "send_enabled": True,
-    "readback_delay_seconds": 0,
     "state_path": "state/test.sqlite3",
     "rooms": [
         {"id": "self-test", "title": "테스트방", "my_name": "나"},
@@ -51,7 +49,9 @@ CONFIG = {
     ],
     "mock_transcripts": TRANSCRIPTS,
 }
-VOLATILE = {"created_at", "expires_at", "operation_id", "confirmation_code", "received_at"}
+VOLATILE = {"created_at", "received_at"}
+# The Rust edition is read-only by design.
+PYTHON_ONLY = {"kakao_prepare_reply", "kakao_commit_reply", "kakao_operation_status"}
 
 
 class Server:
@@ -111,7 +111,10 @@ def append_outside(state: Path) -> None:
 def listed_tools(server: Server) -> list[dict[str, Any]]:
     """Python before 3.13 keeps docstring indentation in the descriptions."""
     tools = server.request("tools/list", {})["tools"]
-    return [{**tool, "description": inspect.cleandoc(tool["description"])} for tool in tools]
+    return [
+        {**tool, "description": inspect.cleandoc(tool["description"])} for tool in tools
+        if tool["name"] not in PYTHON_ONLY
+    ]
 
 
 def scenario(server: Server, state: Path) -> list[tuple[str, dict[str, Any]]]:
@@ -149,37 +152,6 @@ def scenario(server: Server, state: Path) -> list[tuple[str, dict[str, Any]]]:
         )
     call("kakao_get_schedule_candidate", candidate_id=candidate_id)
 
-    fingerprint = call("kakao_read_room", room_id="self-test")["fingerprint"]
-    call("kakao_prepare_reply", room_id="self-test", expected_fingerprint="0" * 64, text="x")
-    call("kakao_prepare_reply", room_id="self-test", expected_fingerprint="xyz", text="x")
-    call("kakao_prepare_reply", room_id="self-test", expected_fingerprint=fingerprint, text=" ")
-    call("kakao_prepare_reply", room_id="self-test", expected_fingerprint=fingerprint, text="가" * 501)
-    prepared = call(
-        "kakao_prepare_reply",
-        room_id="self-test",
-        expected_fingerprint=fingerprint,
-        text=" 좋아요 ",
-        idempotency_key="key-1",
-    )
-    operation = prepared["operation_id"]
-    call("kakao_operation_status", operation_id=operation)
-    call("kakao_commit_reply", operation_id=operation, confirmation_code="WRONG")
-    call("kakao_commit_reply", operation_id="missing", confirmation_code="WRONG")
-    for _ in range(2):
-        call(
-            "kakao_commit_reply",
-            operation_id=operation,
-            confirmation_code=prepared["confirmation_code"].lower(),
-        )
-    call("kakao_operation_status", operation_id=operation)
-    fingerprint = server.call("kakao_read_room", room_id="self-test")["structuredContent"]["fingerprint"]
-    call(
-        "kakao_prepare_reply",
-        room_id="self-test",
-        expected_fingerprint=fingerprint,
-        text="다시",
-        idempotency_key="key-1",
-    )
     call("kakao_health")
     call("kakao_read_room")
     call("kakao_read_room", room_id=5)
@@ -204,10 +176,6 @@ def comparable(label: str, result: dict[str, Any]) -> Any:
 
     masked_text = re.sub(rf'("(?:{"|".join(VOLATILE)})": )("[^"]*"|[\d.]+)', r"\1*", text)
     return mask(result["structuredContent"]), masked_text
-
-
-def comparable_label(label: str) -> str:
-    return re.sub(r"'(operation_id|confirmation_code)': '[^']*'", r"'\1': '*'", label)
 
 
 def startup_seconds(command: list[str], config: Path) -> float:
@@ -237,7 +205,6 @@ def main() -> int:
             server = Server(command, config)
             listings[edition] = (
                 listed_tools(server),
-                server.initialized["instructions"],
                 server.initialized["protocolVersion"],
             )
             outputs[edition] = scenario(server, states[edition])
@@ -249,7 +216,7 @@ def main() -> int:
         for (label, left), (_, right) in zip(outputs["python"], outputs["rust"], strict=True):
             if comparable(label, left) != comparable(label, right):
                 failures += 1
-                print(f"DIFF {comparable_label(label)}\n  python: {left}\n  rust:   {right}")
+                print(f"DIFF {label}\n  python: {left}\n  rust:   {right}")
 
         # Each edition must be able to continue from the other's state file.
         for reader, writer in (("python", "rust"), ("rust", "python")):

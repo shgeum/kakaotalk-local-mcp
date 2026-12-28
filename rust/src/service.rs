@@ -1,19 +1,18 @@
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use serde_json::{Map, Value, json};
 
 use crate::VERSION;
-use crate::adapters::{KakaoAdapter, mock::MockKakaoAdapter, unavailable::UnavailableAdapter};
+use crate::adapters::KakaoAdapter;
+use crate::adapters::mock::MockKakaoAdapter;
+use crate::adapters::win32::{Timing, native_adapter};
 use crate::config::{AdapterKind, RoomConfig, Settings};
 use crate::errors::{Error, Result};
-use crate::fingerprint::{message_digest, snapshot_fingerprint, text_hash};
+use crate::fingerprint::{message_digest, sha256_hex, snapshot_fingerprint};
 use crate::models::{ChatSnapshot, Message};
-use crate::operations::{OperationStore, opaque_hash};
 use crate::parser::parse_chat_text;
 use crate::schedule_gate::detect_schedule_candidate;
 use crate::state::StateStore;
-use crate::text::strip;
 
 const SNAPSHOT_ATTEMPTS: usize = 5;
 const VIP_CATEGORY: &str = "vip_professor";
@@ -32,23 +31,17 @@ fn count_by<'a>(values: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, usiz
     counts
 }
 
-fn stale_draft(message: &str, current_fingerprint: String) -> Error {
-    Error::new("stale_draft", message).with_detail("current_fingerprint", current_fingerprint)
-}
-
 /// Methods take `&mut self`: one caller at a time may drive the KakaoTalk UI.
 pub struct KakaoService {
     settings: Settings,
     adapter: Box<dyn KakaoAdapter>,
     state: StateStore,
-    operations: OperationStore,
 }
 
 impl KakaoService {
     pub fn new(settings: Settings, adapter: Box<dyn KakaoAdapter>) -> Result<Self> {
         Ok(Self {
             state: StateStore::open(&settings.state_path)?,
-            operations: OperationStore::new(settings.operation_ttl_seconds as f64),
             settings,
             adapter,
         })
@@ -57,7 +50,7 @@ impl KakaoService {
     pub fn from_settings(settings: Settings) -> Result<Self> {
         let adapter: Box<dyn KakaoAdapter> = match settings.adapter {
             AdapterKind::Mock => Box::new(MockKakaoAdapter::new(settings.mock_transcripts.clone())),
-            AdapterKind::Win32 => Box::new(UnavailableAdapter),
+            AdapterKind::Win32 => Box::new(native_adapter(Timing::FAST)?),
         };
         Self::new(settings, adapter)
     }
@@ -90,7 +83,7 @@ impl KakaoService {
     ///
     /// KakaoTalk virtualizes long transcripts, so the first Ctrl+A/C result can
     /// be a stale partial window. A non-convergent view must not move a room
-    /// baseline, generate an event, or authorize a reply.
+    /// baseline or generate an event.
     fn snapshot(&mut self, room: &RoomConfig) -> Result<(ChatSnapshot, String)> {
         self.adapter.begin_room_session(&room.title)?;
         let result = self.stable_snapshot(room);
@@ -147,7 +140,7 @@ impl KakaoService {
             "ok": true,
             "service": "hermes-kakao-mcp",
             "version": VERSION,
-            "send_enabled": self.settings.send_enabled,
+            "send_enabled": false,
             "auto_reply_enabled": self.settings.auto_reply_enabled,
             "schedule_automation_enabled": self.settings.schedule_automation_enabled,
             "allowed_room_count": rooms.len(),
@@ -186,7 +179,7 @@ impl KakaoService {
                 })
             })
             .collect();
-        Ok(json!({"ok": true, "rooms": rooms, "send_enabled": self.settings.send_enabled}))
+        Ok(json!({"ok": true, "rooms": rooms, "send_enabled": false}))
     }
 
     pub fn read_room(&mut self, room_id: &str, max_messages: i64) -> Result<Value> {
@@ -238,11 +231,14 @@ impl KakaoService {
             let Some(signals) = detect_schedule_candidate(message) else {
                 continue;
             };
-            let candidate_id = opaque_hash(&format!(
-                "schedule:{}:{fingerprint}:{}",
-                room.room_id,
-                message_digest(message)
-            ));
+            let candidate_id = sha256_hex(
+                format!(
+                    "schedule:{}:{fingerprint}:{}",
+                    room.room_id,
+                    message_digest(message)
+                )
+                .as_bytes(),
+            );
             let payload = json!({
                 "source": "kakao",
                 "source_class": room.category,
@@ -327,6 +323,15 @@ impl KakaoService {
         Ok(json!({"ok": true, "event_count": events.len(), "events": events}))
     }
 
+    /// Events that no webhook or poll has delivered yet.
+    pub fn pending_events(&self) -> Result<Vec<Map<String, Value>>> {
+        self.state.pending_events(None, 20)
+    }
+
+    pub fn mark_event_delivered(&self, event_id: i64) -> Result<bool> {
+        self.state.mark_event_delivered(event_id)
+    }
+
     pub fn poll_schedule_candidates(&self, limit: i64) -> Result<Value> {
         let mut candidates = self.state.pending_schedule_candidates(limit)?;
         candidates.retain(|candidate| {
@@ -383,167 +388,5 @@ impl KakaoService {
             status,
             calendar_event_id,
         )?))
-    }
-
-    pub fn prepare_reply(
-        &mut self,
-        room_id: &str,
-        expected_fingerprint: &str,
-        text: &str,
-        idempotency_key: &str,
-    ) -> Result<Value> {
-        let room = self.room(room_id)?;
-        let text = strip(text);
-        if text.is_empty() {
-            return Err(Error::new("empty_message", "Reply text cannot be empty"));
-        }
-        let max_chars = self.settings.max_message_chars;
-        if text.chars().count() as i64 > max_chars {
-            return Err(Error::new(
-                "message_too_long",
-                "Reply exceeds the configured character limit",
-            )
-            .with_detail("max_chars", max_chars));
-        }
-        if expected_fingerprint.len() != 64
-            || !expected_fingerprint
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit())
-        {
-            return Err(Error::new(
-                "invalid_fingerprint",
-                "Expected fingerprint must be a SHA-256 hex string",
-            ));
-        }
-
-        let (_, current_fingerprint) = self.snapshot(&room)?;
-        if current_fingerprint != expected_fingerprint {
-            return Err(stale_draft(
-                "Room transcript changed before reply preparation",
-                current_fingerprint,
-            ));
-        }
-
-        let idempotency_key = match strip(idempotency_key) {
-            "" => format!("{room_id}:{expected_fingerprint}:{}", text_hash(text)),
-            key => key.to_owned(),
-        };
-        if idempotency_key.chars().count() > 256 {
-            return Err(Error::new(
-                "invalid_idempotency_key",
-                "Idempotency key is too long",
-            ));
-        }
-        if let Some(previous) = self
-            .state
-            .committed_for_idempotency(&opaque_hash(&idempotency_key))?
-        {
-            return Err(Error::new(
-                "already_committed",
-                "This idempotency key was already committed; no new operation was created",
-            )
-            .with_detail("status", previous.status));
-        }
-
-        let operation =
-            self.operations
-                .prepare(room_id, expected_fingerprint, text, &idempotency_key)?;
-        let mut fields =
-            Map::from_iter([("send_enabled".to_owned(), json!(self.settings.send_enabled))]);
-        fields.extend(operation.public());
-        Ok(ok(fields))
-    }
-
-    pub fn commit_reply(&mut self, operation_id: &str, confirmation_code: &str) -> Result<Value> {
-        if !self.settings.send_enabled {
-            return Err(Error::new(
-                "sending_disabled",
-                "Sending is disabled in local configuration; no KakaoTalk input occurred",
-            ));
-        }
-
-        let operation = self
-            .operations
-            .require_for_commit(operation_id, confirmation_code)?;
-        let operation_hash = opaque_hash(&operation.operation_id);
-        if let Some(previous) = self.state.committed_operation(&operation_hash)? {
-            return Ok(json!({
-                "ok": true,
-                "status": previous.status,
-                "verified": previous.verified,
-                "already_committed": true,
-                "retry_allowed": false,
-            }));
-        }
-
-        let room = self.room(&operation.room_id)?;
-        let (_, current_fingerprint) = self.snapshot(&room)?;
-        if current_fingerprint != operation.expected_fingerprint {
-            self.operations.mark(operation_id, "stale");
-            return Err(stale_draft(
-                "Room transcript changed after preparation; no message was sent",
-                current_fingerprint,
-            ));
-        }
-
-        // Terminal before any input happens, so that not even a panic inside the
-        // adapter leaves an operation that could be sent a second time.
-        self.operations.mark(operation_id, "send_unknown");
-        if let Err(error) = self.adapter.send_text(&room.title, &operation.text) {
-            self.state.record_commit(
-                &operation_hash,
-                &operation.idempotency_hash,
-                &operation.room_id,
-                &operation.text_hash,
-                "send_unknown",
-                false,
-            )?;
-            return Err(match error {
-                Error::Bridge(_) => error,
-                Error::Internal(_) => Error::new(
-                    "send_unknown",
-                    "KakaoTalk delivery outcome is unknown; do not retry this operation",
-                ),
-            });
-        }
-        self.operations.mark(operation_id, "sent_pending_readback");
-        std::thread::sleep(Duration::from_secs_f64(
-            self.settings.readback_delay_seconds,
-        ));
-
-        let verified = self
-            .snapshot(&room)
-            .is_ok_and(|(readback, readback_fingerprint)| {
-                readback_fingerprint != current_fingerprint
-                    && readback.messages.last().is_some_and(|latest| {
-                        text_hash(&latest.text) == operation.text_hash
-                            && (room.my_name.is_empty() || latest.sender == room.my_name)
-                    })
-            });
-        let status = if verified {
-            "sent_verified"
-        } else {
-            "sent_unverified"
-        };
-        self.operations.mark(operation_id, status);
-        self.state.record_commit(
-            &operation_hash,
-            &operation.idempotency_hash,
-            &operation.room_id,
-            &operation.text_hash,
-            status,
-            verified,
-        )?;
-        Ok(json!({
-            "ok": true,
-            "status": status,
-            "verified": verified,
-            "already_committed": false,
-            "retry_allowed": false,
-        }))
-    }
-
-    pub fn operation_status(&mut self, operation_id: &str) -> Result<Value> {
-        Ok(ok(self.operations.status(operation_id)?))
     }
 }

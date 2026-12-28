@@ -1,14 +1,46 @@
 # KakaoTalk Local MCP, Rust 버전
 
-Python 버전을 Rust exe 하나로 옮기는 작업입니다. 아직 실제 카카오톡에는 연결되지 않으므로, 실사용은 저장소 루트의 Python 버전을 이용해 주세요.
+Python 버전을 Rust exe 하나로 옮기는 작업입니다. **읽기 전용**이라 메시지를 보내는 기능과 도구가 없습니다.
 
 | 단계 | 내용 | 상태 |
 |---|---|---|
-| 1 | 설정, 메시지 파싱, 상태 DB, MCP 서버와 도구 11개 | 완료 |
-| 2 | Windows 창 연동, 승인 후 전송, watcher, 방 등록 명령 | 예정 |
+| 1 | 설정, 메시지 파싱, 상태 DB, MCP 서버 | 완료 |
+| 2 | Windows 창 연동, watcher, 방 등록 명령 | 실제 PC 확인 중 |
 | 3 | backend watcher, 설치 스크립트, exe 배포 | 예정 |
 
-`config.json`과 상태 DB는 Python 버전과 같은 형식을 씁니다. 지금은 `adapter`가 `mock`일 때만 방을 읽을 수 있고, `win32`이면 카카오톡에 접근하는 도구가 `win32_adapter_unavailable` 오류를 돌려줍니다.
+`config.json`과 상태 DB는 Python 버전과 같은 형식을 씁니다. `send_enabled`는 값이 올바른지만 확인하고 사용하지 않습니다.
+
+## PC에서 확인하기
+
+카카오톡에 로그인한 상태에서 PowerShell을 열고 exe가 있는 폴더에서 실행합니다. `나와의 채팅`으로 확인하는 것을 권장합니다. 읽는 동안에는 카카오톡 창이 잠깐 앞으로 나오므로 키보드와 마우스를 쓰지 말아 주세요. 닫힌 방을 읽으면 창이 잠깐 열려 메시지가 읽음으로 표시됩니다.
+
+1. 빈 설정을 만듭니다.
+
+   ```powershell
+   '{"adapter": "win32", "rooms": []}' | Set-Content -Encoding ascii config.json
+   ```
+
+2. `나와의 채팅`을 별도 창으로 하나만 열고 등록합니다. 방 제목은 출력하지 않습니다.
+
+   ```powershell
+   .\hermes-kakao-mcp.exe --config config.json adopt-open-room --room-id self-test --self-chat
+   ```
+
+3. 텍스트를 하나 복사해 둔 뒤 속도와 결과를 확인합니다. 메시지 내용은 출력하지 않습니다.
+
+   ```powershell
+   .\hermes-kakao-mcp.exe --config config.json measure-room --room-id self-test
+   ```
+
+4. 채팅창을 닫고 3번을 한 번 더 실행합니다. 이번에는 방을 검색해서 여는 과정까지 확인합니다.
+
+`same_result`가 `true`이고 `errors`가 모두 비어 있으면 정상입니다. `fast`는 새 대기 방식, `careful`은 Python 버전과 같은 대기 시간입니다. 복사해 둔 텍스트가 그대로 붙여넣어지는지도 확인해 주세요.
+
+## 대기 시간
+
+- 카카오톡의 상태를 볼 수 있는 단계는 준비되는 즉시 넘어가고, 볼 수 없는 단계만 짧게 기다립니다.
+- 빈 내용이 복사되면 Python 버전의 대기 시간으로 한 번 더 읽습니다.
+- 검색 결과가 나오기를 기다리는 0.6초는 줄이지 않았습니다. 너무 일찍 누르면 다른 방이 열려 읽음으로 표시될 수 있습니다.
 
 ## 빌드와 검증
 
@@ -16,7 +48,6 @@ Python 버전을 Rust exe 하나로 옮기는 작업입니다. 아직 실제 카
 cd rust
 cargo build --release
 cargo test
-target/release/hermes-kakao-mcp --config config.json validate-config
 ```
 
 Python 버전과 같은 요청을 보내 응답을 비교하려면 저장소 루트에서 실행합니다.

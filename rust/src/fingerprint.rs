@@ -72,10 +72,6 @@ pub fn snapshot_fingerprint(room_id: &str, messages: &[Message]) -> String {
     })
 }
 
-pub fn text_hash(text: &str) -> String {
-    sha256_hex(normalized(text).as_bytes())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

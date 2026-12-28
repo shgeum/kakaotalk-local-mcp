@@ -15,10 +15,11 @@ use crate::config::load_settings;
 use crate::errors::{Error, Result};
 use crate::service::KakaoService;
 
-const INSTRUCTIONS: &str = "Fail-closed KakaoTalk PC bridge. Use only room_id values from \
-    kakao_allowed_rooms. Never call kakao_commit_reply without explicit current-turn user approval.";
+const INSTRUCTIONS: &str = "Fail-closed, read-only KakaoTalk PC bridge. Use only room_id \
+    values from kakao_allowed_rooms. It cannot send messages.";
 
-/// Names, descriptions and schemas, exactly as the Python edition publishes them.
+/// Names, descriptions and schemas of the Python edition's tools, without its
+/// three send tools.
 static TOOLS: LazyLock<Vec<Tool>> = LazyLock::new(|| {
     let listed: ListToolsResult =
         serde_json::from_str(include_str!("tools.json")).expect("bundled tool list is valid");
@@ -111,24 +112,6 @@ fn prepare_call(name: &str, arguments: &Arguments) -> ArgumentResult<Option<Tool
                 service.update_schedule_candidate(&candidate_id, &status, &calendar_event_id)
             })
         }
-        "kakao_prepare_reply" => {
-            let room_id = arguments.string("room_id")?;
-            let expected_fingerprint = arguments.string("expected_fingerprint")?;
-            let text = arguments.string("text")?;
-            let idempotency_key = arguments.string_or_empty("idempotency_key")?;
-            Box::new(move |service| {
-                service.prepare_reply(&room_id, &expected_fingerprint, &text, &idempotency_key)
-            })
-        }
-        "kakao_commit_reply" => {
-            let operation_id = arguments.string("operation_id")?;
-            let confirmation_code = arguments.string("confirmation_code")?;
-            Box::new(move |service| service.commit_reply(&operation_id, &confirmation_code))
-        }
-        "kakao_operation_status" => {
-            let operation_id = arguments.string("operation_id")?;
-            Box::new(move |service| service.operation_status(&operation_id))
-        }
         _ => return Ok(None),
     };
     Ok(Some(call))
@@ -156,8 +139,8 @@ struct KakaoServer {
 
 impl KakaoServer {
     fn run(&self, name: &str, call: ToolCall) -> CallToolResult {
-        // A panic cannot leave an operation resendable (see commit_reply), so
-        // the service stays usable after one.
+        // Calls keep no half-finished state in the service, so it stays usable
+        // after a panic.
         let mut slot = self.service.lock().unwrap_or_else(PoisonError::into_inner);
         let service = match &mut *slot {
             Some(service) => service,
@@ -240,7 +223,7 @@ mod tests {
 
     #[test]
     fn every_listed_tool_is_implemented() {
-        assert_eq!(TOOLS.len(), 11);
+        assert_eq!(TOOLS.len(), 8);
         for tool in TOOLS.iter() {
             let required = tool.input_schema.get("required").and_then(Value::as_array);
             let arguments = required

@@ -1,13 +1,15 @@
-//! Bounded local state for events, operations, and schedule candidates.
+//! Bounded local state for events and schedule candidates.
 //!
 //! Opaque local room IDs and fail-closed state boundaries were inspired by
 //! https://github.com/channprj/kmsg. This module is an original implementation;
 //! see THIRD_PARTY_NOTICES.md for attribution details.
 //!
 //! The schema and stored values are shared with the Python edition, so either
-//! one can open a state file written by the other.
+//! one can open a state file written by the other. The `commits` table is only used
+//! by the Python edition, because this one cannot send messages.
 
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
@@ -15,7 +17,6 @@ use serde_json::{Map, Value, json};
 use crate::errors::{Error, Result};
 use crate::fingerprint::{snapshot_fingerprint, tail_digests};
 use crate::models::Message;
-use crate::operations::unix_time;
 use crate::text::strip;
 
 const SCHEMA: &str = "
@@ -94,10 +95,11 @@ pub struct Observation {
     pub uncertain_overlap: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CommitRecord {
-    pub status: String,
-    pub verified: bool,
+/// Seconds since the Unix epoch.
+fn unix_time() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |elapsed| elapsed.as_secs_f64())
 }
 
 /// Return the safest end index for the longest previous suffix in current.
@@ -457,62 +459,6 @@ impl StateStore {
              WHERE status IN ('registered', 'dismissed', 'stale', 'failed') AND updated_at < ?",
             [cutoff],
         )?)
-    }
-
-    pub fn committed_for_idempotency(
-        &self,
-        idempotency_hash: &str,
-    ) -> Result<Option<CommitRecord>> {
-        self.find_commit(
-            "SELECT status, verified FROM commits WHERE idempotency_hash = ?",
-            idempotency_hash,
-        )
-    }
-
-    pub fn committed_operation(&self, operation_hash: &str) -> Result<Option<CommitRecord>> {
-        self.find_commit(
-            "SELECT status, verified FROM commits WHERE operation_hash = ?",
-            operation_hash,
-        )
-    }
-
-    fn find_commit(&self, query: &str, hash: &str) -> Result<Option<CommitRecord>> {
-        Ok(self
-            .connection
-            .query_row(query, [hash], |row| {
-                Ok(CommitRecord {
-                    status: row.get(0)?,
-                    verified: row.get(1)?,
-                })
-            })
-            .optional()?)
-    }
-
-    pub fn record_commit(
-        &self,
-        operation_hash: &str,
-        idempotency_hash: &str,
-        room_id: &str,
-        text_hash: &str,
-        status: &str,
-        verified: bool,
-    ) -> Result<()> {
-        self.connection.execute(
-            "INSERT INTO commits(
-                 operation_hash, idempotency_hash, room_id, text_hash,
-                 status, verified, committed_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)",
-            params![
-                operation_hash,
-                idempotency_hash,
-                room_id,
-                text_hash,
-                status,
-                verified,
-                unix_time()
-            ],
-        )?;
-        Ok(())
     }
 }
 

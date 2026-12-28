@@ -58,3 +58,10 @@ jobs:
           bin=target/release/hermes-kakao-mcp
           if [ "$RUNNER_OS" = Windows ]; then bin="$bin.exe"; fi
           python ../tests/compare_rust.py "$bin"
+      - name: Upload the Windows exe
+        if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-kakao-mcp-windows
+          path: rust/target/release/hermes-kakao-mcp.exe
+          if-no-files-found: error

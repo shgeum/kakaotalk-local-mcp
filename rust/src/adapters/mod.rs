@@ -1,5 +1,8 @@
+pub mod desktop;
 pub mod mock;
-pub mod unavailable;
+pub mod win32;
+#[cfg(windows)]
+mod win32_desktop;
 
 use serde_json::{Map, Value};
 
@@ -23,7 +26,4 @@ pub trait KakaoAdapter: Send {
 
     /// Read the visible transcript from one exact room title.
     fn read_raw(&mut self, exact_room_title: &str) -> Result<String>;
-
-    /// Send one text message to one already-open exact room title.
-    fn send_text(&mut self, exact_room_title: &str, text: &str) -> Result<()>;
 }

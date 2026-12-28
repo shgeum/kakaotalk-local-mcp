@@ -73,12 +73,8 @@ pub struct BackendCollectorConfig {
 pub struct Settings {
     pub config_path: PathBuf,
     pub adapter: AdapterKind,
-    pub send_enabled: bool,
     pub auto_reply_enabled: bool,
     pub schedule_automation_enabled: bool,
-    pub max_message_chars: i64,
-    pub operation_ttl_seconds: i64,
-    pub readback_delay_seconds: f64,
     pub watch_interval_seconds: f64,
     pub event_retention_minutes: i64,
     pub schedule_candidate_retention_minutes: i64,
@@ -238,8 +234,13 @@ fn parse_settings(config_path: PathBuf, data: &Map<String, Value>) -> Result<Set
     }
     .ok_or_else(|| Error::config("mock_transcripts must map strings to strings"))?;
 
-    let send_enabled = bool_or(data, "send_enabled", false)
+    // Settings of the Python edition's send feature. This edition cannot send, so
+    // they are only checked, to accept and reject the same shared files.
+    bool_or(data, "send_enabled", false)
         .ok_or_else(|| Error::config("send_enabled must be true or false"))?;
+    bounded_int(data, "max_message_chars", 500, 1, 2000)?;
+    bounded_int(data, "operation_ttl_seconds", 60, 10, 300)?;
+    bounded_float(data, "readback_delay_seconds", 1.0, 0.0, 10.0)?;
     if bool_or(data, "auto_reply_enabled", false) != Some(false) {
         return Err(Error::config(
             "auto_reply_enabled must remain false; schedule ingestion never sends source-chat replies",
@@ -250,7 +251,7 @@ fn parse_settings(config_path: PathBuf, data: &Map<String, Value>) -> Result<Set
 
     let backend_collector = match data.get("backend_collector") {
         None | Some(Value::Null) => None,
-        Some(Value::Object(raw)) => Some(parse_backend(raw, &rooms, adapter, send_enabled)?),
+        Some(Value::Object(raw)) => Some(parse_backend(raw, &rooms, adapter)?),
         Some(_) => {
             return Err(Error::config("backend_collector must be null or an object"));
         }
@@ -264,12 +265,8 @@ fn parse_settings(config_path: PathBuf, data: &Map<String, Value>) -> Result<Set
     Ok(Settings {
         config_path,
         adapter,
-        send_enabled,
         auto_reply_enabled: false,
         schedule_automation_enabled,
-        max_message_chars: bounded_int(data, "max_message_chars", 500, 1, 2000)?,
-        operation_ttl_seconds: bounded_int(data, "operation_ttl_seconds", 60, 10, 300)?,
-        readback_delay_seconds: bounded_float(data, "readback_delay_seconds", 1.0, 0.0, 10.0)?,
         watch_interval_seconds: bounded_float(data, "watch_interval_seconds", 8.0, 3.0, 60.0)?,
         event_retention_minutes: bounded_int(data, "event_retention_minutes", 60, 1, 1440)?,
         schedule_candidate_retention_minutes: bounded_int(
@@ -376,7 +373,6 @@ fn parse_backend(
     raw: &Map<String, Value>,
     rooms: &[RoomConfig],
     adapter: AdapterKind,
-    send_enabled: bool,
 ) -> Result<BackendCollectorConfig> {
     let enabled = bool_or(raw, "enabled", false)
         .ok_or_else(|| Error::config("backend_collector.enabled must be boolean"))?;
@@ -423,11 +419,6 @@ fn parse_backend(
     if enabled && adapter != AdapterKind::Win32 {
         return Err(Error::config(
             "An enabled backend_collector requires the win32 adapter",
-        ));
-    }
-    if enabled && send_enabled {
-        return Err(Error::config(
-            "An enabled backend_collector requires send_enabled=false",
         ));
     }
     Ok(BackendCollectorConfig {
@@ -510,7 +501,6 @@ mod tests {
     #[test]
     fn config_is_fail_closed_by_default() {
         let settings = load(json!({"adapter": "mock"})).unwrap();
-        assert!(!settings.send_enabled);
         assert!(!settings.auto_reply_enabled);
         assert!(!settings.schedule_automation_enabled);
         assert!(settings.backend_collector.is_none());
@@ -609,24 +599,20 @@ mod tests {
     }
 
     #[test]
-    fn backend_collector_stays_scoped_and_read_only() {
-        let config = |adapter: &str, send: bool, ids: Value| {
+    fn backend_collector_stays_scoped() {
+        let config = |adapter: &str, ids: Value| {
             json!({
                 "adapter": adapter,
-                "send_enabled": send,
                 "rooms": [{"id": "room-one", "title": "private"}],
                 "backend_collector": {"enabled": true, "room_ids": ids},
             })
         };
-        let settings = load(config("win32", false, json!(["room-one"]))).unwrap();
+        let settings = load(config("win32", json!(["room-one"]))).unwrap();
         assert!(settings.backend_enabled());
-        assert!(message(config("mock", false, json!(["room-one"]))).contains("win32"));
-        assert!(message(config("win32", true, json!(["room-one"]))).contains("send_enabled"));
-        assert!(message(config("win32", false, json!(["other"]))).contains("allowlisted"));
-        assert!(message(config("win32", false, json!([]))).contains("1 to 16"));
-        assert!(
-            message(config("win32", false, json!(["room-one", "room-one"]))).contains("1 to 16")
-        );
+        assert!(message(config("mock", json!(["room-one"]))).contains("win32"));
+        assert!(message(config("win32", json!(["other"]))).contains("allowlisted"));
+        assert!(message(config("win32", json!([]))).contains("1 to 16"));
+        assert!(message(config("win32", json!(["room-one", "room-one"]))).contains("1 to 16"));
     }
 
     #[test]

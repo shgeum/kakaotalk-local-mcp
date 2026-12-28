@@ -1,16 +1,18 @@
-//! Restricted KakaoTalk PC MCP bridge for Hermes.
+//! Restricted, read-only KakaoTalk PC MCP bridge for Hermes.
 
 pub mod adapters;
 pub mod config;
 pub mod errors;
 pub mod fingerprint;
 pub mod models;
-pub mod operations;
 pub mod parser;
+pub mod room_setup;
 pub mod schedule_gate;
 pub mod server;
 pub mod service;
 pub mod state;
 pub mod text;
+pub mod watcher;
+pub mod webhook;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
