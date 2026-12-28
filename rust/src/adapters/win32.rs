@@ -863,6 +863,11 @@ impl KakaoAdapter for Win32KakaoAdapter {
         }
     }
 
+    fn enter_open_room(&mut self, exact_room_title: &str) -> Result<()> {
+        self.opened = None;
+        self.find_exact_room(exact_room_title).map(|_| ())
+    }
+
     fn end_room_session(&mut self, exact_room_title: &str) -> Result<()> {
         let Some(opened) = self.opened.take() else {
             return Ok(());

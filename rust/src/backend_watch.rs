@@ -36,6 +36,24 @@ fn candidate_context(records: &[BackendRecord], source_index: usize) -> Vec<Valu
         .collect()
 }
 
+/// The part of a batch to keep for the local reader: nothing unless the room was chosen,
+/// and never the context rows from before the cursor.
+fn handoff<'a>(
+    handoff_room_ids: &[String],
+    room_id: &str,
+    records: &'a [BackendRecord],
+    cursor: i64,
+) -> &'a [BackendRecord] {
+    if !handoff_room_ids.iter().any(|id| id == room_id) {
+        return &[];
+    }
+    let first_new = records
+        .iter()
+        .position(|record| record.log_id > cursor)
+        .unwrap_or(records.len());
+    &records[first_new..]
+}
+
 struct BackendIngestionRunner<'a> {
     settings: &'a Settings,
     collector: &'a mut EphemeralV2Collector,
@@ -94,7 +112,12 @@ impl BackendIngestionRunner<'_> {
             })?;
         let mut candidates = Vec::new();
         let mut new_text_count = 0;
-        for (index, record) in records.iter().enumerate() {
+        let texts = records
+            .iter()
+            .filter(|record| record.is_text)
+            .cloned()
+            .collect::<Vec<_>>();
+        for (index, record) in texts.iter().enumerate() {
             if record.log_id <= cursor {
                 continue;
             }
@@ -127,7 +150,7 @@ impl BackendIngestionRunner<'_> {
                 "source_label": room.source_label,
                 "source_people": room.source_people,
                 "received_at": iso_timestamp(record.sent_at),
-                "context": candidate_context(&records, index),
+                "context": candidate_context(&texts, index),
                 "signals": signals,
             });
             candidates.push((candidate_id, source_fingerprint, payload));
@@ -138,6 +161,7 @@ impl BackendIngestionRunner<'_> {
             cursor,
             observed_through,
             &candidates,
+            handoff(&backend.handoff_room_ids, room_id, &records, cursor),
         )?;
         self.state.purge_terminal_schedule_candidates(
             self.settings.schedule_candidate_retention_minutes,
@@ -170,12 +194,21 @@ fn report_error(
     Ok(())
 }
 
+fn purge_handoff(settings: &Settings, state: &StateStore) -> Result<()> {
+    if let Some(backend) = &settings.backend_collector {
+        state
+            .purge_backend_messages(&backend.handoff_room_ids, backend.handoff_retention_minutes)?;
+    }
+    Ok(())
+}
+
 fn run_cycle(
     settings: &Settings,
     collector: &mut EphemeralV2Collector,
     state: &mut StateStore,
     room_ids: &[String],
 ) -> Result<Vec<Value>> {
+    purge_handoff(settings, state)?;
     let mut runner = BackendIngestionRunner {
         settings,
         collector,
@@ -233,6 +266,8 @@ pub fn run(
         if stop.requested() {
             break;
         }
+        // Also while KakaoTalk is closed and no cycle can run.
+        purge_handoff(&settings, &state)?;
         state.update_backend_collector_status("bootstrapping", watched_room_count, 0, None, 0)?;
         let bootstrap = match collector.bootstrap(&mut adapter) {
             Ok(result) => result,
@@ -412,6 +447,31 @@ mod tests {
     use crate::config::RoomConfig;
 
     #[test]
+    fn only_new_messages_of_chosen_rooms_are_handed_off() {
+        let records = (8..12)
+            .map(|log_id| BackendRecord {
+                log_id,
+                sender: "self",
+                sent_at: 1_700_000_000,
+                text: format!("메시지 {log_id}"),
+                is_text: true,
+            })
+            .collect::<Vec<_>>();
+        let ids = |records: &[BackendRecord]| {
+            records
+                .iter()
+                .map(|record| record.log_id)
+                .collect::<Vec<_>>()
+        };
+        let chosen = ["room-a".to_owned()];
+        // 8 and 9 are context from before the cursor.
+        assert_eq!(ids(handoff(&chosen, "room-a", &records, 9)), [10, 11]);
+        assert!(handoff(&chosen, "room-b", &records, 9).is_empty());
+        assert!(handoff(&[], "room-a", &records, 9).is_empty());
+        assert!(handoff(&chosen, "room-a", &records, 11).is_empty());
+    }
+
+    #[test]
     fn timestamp_and_context_are_bounded_and_stable() {
         let records = (0..6)
             .map(|index| BackendRecord {
@@ -419,6 +479,7 @@ mod tests {
                 sender: if index % 2 == 0 { "other" } else { "self" },
                 sent_at: 1_700_000_000 + index,
                 text: format!("메시지 {index}"),
+                is_text: true,
             })
             .collect::<Vec<_>>();
         let context = candidate_context(&records, 5);
