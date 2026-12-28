@@ -572,6 +572,11 @@ fn max_log_id(connection: &Connection, id_column: &str) -> Result<i64> {
     Ok(value.unwrap_or(0))
 }
 
+/// False when the row limit cut the read short, so newer rows are still waiting.
+fn caught_up(connection: &Connection, observed_through: i64) -> Result<bool> {
+    Ok(observed_through >= max_chat_log_id(connection)?)
+}
+
 fn read_record_rows(
     mut rows: rusqlite::Rows<'_>,
     self_author_id: i64,
@@ -895,7 +900,12 @@ impl EphemeralV2Collector {
             limit,
             3,
         )?;
-        self.last_signatures.insert(room_id.to_owned(), signature);
+        // Without a signature the room counts as changed, so the next cycle reads the rest.
+        if caught_up(&connection, observed_through)? {
+            self.last_signatures.insert(room_id.to_owned(), signature);
+        } else {
+            self.last_signatures.remove(room_id);
+        }
         Ok((records, observed_through))
     }
 
@@ -1397,6 +1407,20 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(1, OTHER_SENDER), (2, SELF_SENDER), (3, OTHER_SENDER)]
         );
+    }
+
+    #[test]
+    fn a_full_batch_is_not_mistaken_for_the_end_of_the_chat() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE chatLogs(id INTEGER PRIMARY KEY, authorId INTEGER, type INTEGER, message TEXT, sendAt INTEGER);
+             INSERT INTO chatLogs VALUES (1, 2, 1, 'a', 1), (2, 2, 1, 'b', 2), (3, 2, 2, 'photo', 3);",
+        ).unwrap();
+        let (_, first) = read_chat_records(&connection, 0, 1, 2, 0).unwrap();
+        assert_eq!(first, 2);
+        assert!(!caught_up(&connection, first).unwrap());
+        let (_, second) = read_chat_records(&connection, first, 1, 2, 0).unwrap();
+        assert!(caught_up(&connection, second).unwrap());
     }
 
     #[test]

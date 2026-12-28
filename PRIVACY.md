@@ -16,6 +16,8 @@ Depending on enabled features, the bridge may temporarily process:
 
 The state database stores operational cursors, fingerprints, bounded events, candidate state, and idempotency records. Retention is configurable. Do not sync this state directory to cloud storage.
 
+The Rust backend watcher can also keep the text of new messages for rooms listed in `backend_collector.handoff_room_ids`, so that another program on the same computer can read them. This is off by default. The text is stored unencrypted and is deleted after `handoff_retention_minutes` (seven days by default) while the watcher runs.
+
 The project does not intentionally persist raw database keys, plaintext KakaoTalk databases, or a full transcript archive.
 
 ## Data exposed through MCP

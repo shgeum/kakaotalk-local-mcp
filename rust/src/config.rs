@@ -67,6 +67,9 @@ pub struct BackendCollectorConfig {
     pub max_batch_rows: i64,
     pub bootstrap_retry_seconds: f64,
     pub expected_client_version: String,
+    /// Rooms whose new messages are kept in the local state for another local program to read.
+    pub handoff_room_ids: Vec<String>,
+    pub handoff_retention_minutes: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -430,12 +433,30 @@ fn parse_backend(
             "An enabled backend_collector requires the win32 adapter",
         ));
     }
+    let handoff_room_ids: Vec<String> = match raw.get("handoff_room_ids") {
+        None => Some(Vec::new()),
+        Some(value) => value.as_array().and_then(|ids| {
+            ids.iter()
+                .map(|id| id.as_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()
+        }),
+    }
+    .filter(|ids| {
+        ids.iter()
+            .enumerate()
+            .all(|(index, id)| room_ids.contains(id) && !ids[..index].contains(id))
+    })
+    .ok_or_else(|| {
+        Error::config("backend_collector.handoff_room_ids must be unique ids from room_ids")
+    })?;
     Ok(BackendCollectorConfig {
         enabled,
         room_ids,
         max_batch_rows: bounded_int(raw, "max_batch_rows", 200, 1, 1000)?,
         bootstrap_retry_seconds: bounded_float(raw, "bootstrap_retry_seconds", 30.0, 5.0, 600.0)?,
         expected_client_version: expected_client_version.to_owned(),
+        handoff_room_ids,
+        handoff_retention_minutes: bounded_int(raw, "handoff_retention_minutes", 10080, 60, 43200)?,
     })
 }
 
@@ -631,6 +652,46 @@ mod tests {
         assert!(message(config("win32", json!(["other"]))).contains("allowlisted"));
         assert!(message(config("win32", json!([]))).contains("1 to 16"));
         assert!(message(config("win32", json!(["room-one", "room-one"]))).contains("1 to 16"));
+    }
+
+    #[test]
+    fn message_handoff_is_off_unless_a_watched_room_is_named() {
+        let config = |extra: Value| {
+            let mut backend = json!({"enabled": true, "room_ids": ["room-one"]});
+            backend
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            json!({
+                "adapter": "win32",
+                "rooms": [
+                    {"id": "room-one", "title": "private"},
+                    {"id": "room-two", "title": "unwatched"},
+                ],
+                "backend_collector": backend,
+            })
+        };
+        let backend = |extra| load(config(extra)).unwrap().backend_collector.unwrap();
+        let default = backend(json!({}));
+        assert!(default.handoff_room_ids.is_empty());
+        assert_eq!(default.handoff_retention_minutes, 10080);
+        let chosen = backend(json!({"handoff_room_ids": ["room-one"]}));
+        assert_eq!(chosen.handoff_room_ids, ["room-one"]);
+        for ids in [
+            json!(["room-two"]),
+            json!(["room-one", "room-one"]),
+            json!("room-one"),
+            json!([1]),
+        ] {
+            assert!(
+                message(config(json!({"handoff_room_ids": ids}))).contains("handoff_room_ids"),
+                "{ids}"
+            );
+        }
+        assert!(
+            message(config(json!({"handoff_retention_minutes": 1})))
+                .contains("handoff_retention_minutes")
+        );
     }
 
     #[test]
