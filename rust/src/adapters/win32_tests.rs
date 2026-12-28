@@ -399,6 +399,25 @@ fn already_open_room_stays_open() {
 }
 
 #[test]
+fn entering_an_open_room_never_opens_or_closes_one() {
+    let (mut adapter, desktop) = fixture(&["가족방"]);
+    let error = adapter.enter_open_room("가족방").unwrap_err();
+    assert_eq!(error.code(), "room_not_open");
+    desktop.with(|world| {
+        assert!(world.opened_titles.is_empty() && world.keys.is_empty());
+        assert_eq!(world.foreground, OTHER_APP);
+        world.open_room("가족방");
+        world.foreground = OTHER_APP;
+    });
+    adapter.enter_open_room("가족방").unwrap();
+    adapter.end_room_session("가족방").unwrap();
+    desktop.with(|world| {
+        assert!(world.is_open("가족방") && world.keys.is_empty());
+        assert_eq!(world.foreground, OTHER_APP);
+    });
+}
+
+#[test]
 fn missing_and_ambiguous_rooms_are_refused() {
     let (mut adapter, desktop) = fixture(&["가족방 2"]);
     let error = adapter.begin_room_session("가족방").unwrap_err();

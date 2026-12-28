@@ -61,7 +61,34 @@ $dir = "$env:LOCALAPPDATA\hermes-kakao-mcp"
 
 처음 실행한 방은 현재 로그 ID를 기준선으로 저장하고, 다음 실행부터 새 텍스트만 처리합니다. 일정 후보는 기존 MCP 도구에서 확인할 수 있습니다. DB watcher가 맡은 방에는 `kakao_observe_room`이나 `watch`를 함께 쓰지 마세요. 같은 메시지가 두 번 일정 후보가 될 수 있습니다.
 
-키와 복호화된 DB는 파일로 저장하지 않습니다. DB 키를 KakaoTalk 프로세스 메모리에서 찾기 위해 watcher가 지정된 방을 한 번씩 열며, 이때 카카오톡에서 메시지가 읽음으로 바뀔 수 있습니다.
+### 다른 로컬 프로그램에 새 메시지 넘기기
+
+기본은 꺼짐입니다. `backend_collector.handoff_room_ids`에 `room_ids` 중 넘길 방을 적으면, watcher가 그 방의 새 메시지를 상태 DB의 `backend_messages` 표에 남깁니다. 같은 PC의 프로그램은 상태 DB를 읽기 전용으로 열어 `seq` 순서로 읽습니다. MCP 도구로는 내보내지 않습니다.
+
+- 메시지 내용이 상태 DB에 **암호화 없이** 저장됩니다. `handoff_retention_minutes`가 지나면 지웁니다(기본 7일, 1시간~30일).
+- 목록에서 방을 빼고 watcher를 다시 켜면 그 방의 남은 메시지를 지웁니다. watcher가 꺼져 있는 동안에는 지우지 않습니다.
+- 사진, 파일, 이모티콘, 공유 카드 등은 `[사진]`이나 `[파일] 견적서.pdf`처럼 종류와 카카오톡이 보여 주는 글만 넘깁니다. 사진과 파일 자체는 넘기지 않습니다. 답장은 답장 글만 넘깁니다. 지운 메시지와 입장·퇴장 알림은 넘기지 않습니다.
+- 켜기 전의 대화는 넘기지 않습니다. 보낸 사람은 `self`와 `other`로만 구분합니다.
+
+```json
+"backend_collector": {
+  "enabled": true,
+  "room_ids": ["family"],
+  "handoff_room_ids": ["family"]
+}
+```
+
+키와 복호화된 DB는 파일로 저장하지 않습니다. DB 키를 KakaoTalk 프로세스 메모리에서 찾기 위해 watcher가 켜질 때와 DB 읽기가 끊겼을 때 지정된 방을 잠깐 열며, 이때 카카오톡에서 메시지가 읽음으로 바뀔 수 있습니다. 이미 열려 있는 방은 새로 열거나 닫지 않습니다. 그다음 새 메시지를 읽을 때는 방을 열지 않습니다.
+
+### 방을 열지 않을 시간 정하기
+
+`backend_collector.no_open_hours`에 적은 시간에는 watcher가 방을 스스로 열지 않습니다. PC의 현지 시각이고 `from`은 포함, `until`은 제외합니다. 아래는 오전 1시부터 9시 전까지입니다.
+
+```json
+"no_open_hours": {"from": 1, "until": 9}
+```
+
+이 시간에 watcher가 켜지면 상태가 `backend_no_open_hours`가 됩니다. 감시할 방을 직접 열어 두면 30초(`bootstrap_retry_seconds`) 안에 시작하고, 열지 않으면 시간이 지난 뒤 스스로 열어 밀린 메시지부터 읽습니다. MCP 도구 `kakao_read_room`과 `kakao_observe_room`에는 적용되지 않습니다.
 
 ## PC에서 확인하기
 

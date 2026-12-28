@@ -14,6 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Map, Value, json};
 
+use crate::backend_v2::BackendRecord;
 use crate::errors::{Error, Result};
 use crate::fingerprint::{snapshot_fingerprint, tail_digests};
 use crate::models::Message;
@@ -64,6 +65,30 @@ const SCHEMA: &str = "
         last_cycle_at REAL NOT NULL,
         error_code TEXT,
         last_candidate_count INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS backend_messages (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL,
+        source_hash TEXT NOT NULL,
+        log_id INTEGER NOT NULL,
+        sender_role TEXT NOT NULL,
+        sent_at INTEGER NOT NULL,
+        text TEXT NOT NULL,
+        created_at REAL NOT NULL,
+        UNIQUE (room_id, source_hash, log_id)
+    );
+    CREATE TABLE IF NOT EXISTS backend_attachments (
+        room_id TEXT NOT NULL,
+        source_hash TEXT NOT NULL,
+        log_id INTEGER NOT NULL,
+        sender_role TEXT NOT NULL,
+        sent_at INTEGER NOT NULL,
+        name TEXT,
+        urls_json TEXT NOT NULL,
+        tries INTEGER NOT NULL DEFAULT 0,
+        next_try_at REAL NOT NULL,
+        created_at REAL NOT NULL,
+        PRIMARY KEY (room_id, source_hash, log_id)
     );
     CREATE TABLE IF NOT EXISTS commits (
         operation_hash TEXT PRIMARY KEY,
@@ -162,8 +187,16 @@ fn find_candidate(connection: &Connection, candidate_id: &str) -> Result<Map<Str
 
 /// Small SQLite state store.
 ///
-/// Transcript history is never persisted. Room state keeps only hashes; event
-/// payload text is retained for the configured short window and then purged.
+/// Room state keeps only hashes. Event payload text is retained for the configured
+/// short window and then purged. So are the new messages of rooms the owner listed in
+/// `handoff_room_ids`; no other transcript text is persisted.
+pub struct PendingAttachment {
+    row: i64,
+    pub name: Option<String>,
+    pub urls: Vec<String>,
+    pub tries: u32,
+}
+
 pub struct StateStore {
     connection: Connection,
 }
@@ -176,6 +209,8 @@ impl StateStore {
         let connection = Connection::open(path)?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
+        // Overwrite purged message text instead of leaving it in free pages.
+        connection.pragma_update(None, "secure_delete", "ON")?;
         connection.execute_batch(SCHEMA)?;
         Ok(Self { connection })
     }
@@ -322,6 +357,7 @@ impl StateStore {
         expected_log_id: i64,
         observed_through_log_id: i64,
         candidates: &[(String, String, Value)],
+        handoff: &[BackendRecord],
     ) -> Result<usize> {
         if observed_through_log_id < expected_log_id {
             return Err(Error::new(
@@ -366,6 +402,40 @@ impl StateStore {
                 ],
             )?;
         }
+        for record in handoff {
+            transaction.execute(
+                "INSERT OR IGNORE INTO backend_messages(
+                     room_id, source_hash, log_id, sender_role, sent_at, text, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    room_id,
+                    source_hash,
+                    record.log_id,
+                    record.sender,
+                    record.sent_at,
+                    record.handoff_text(),
+                    now
+                ],
+            )?;
+            if let Some(attachment) = &record.attachment {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO backend_attachments(
+                         room_id, source_hash, log_id, sender_role, sent_at, name, urls_json,
+                         next_try_at, created_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                    params![
+                        room_id,
+                        source_hash,
+                        record.log_id,
+                        record.sender,
+                        record.sent_at,
+                        attachment.name,
+                        json!(attachment.urls).to_string(),
+                        now
+                    ],
+                )?;
+            }
+        }
         let updated = transaction.execute(
             "UPDATE backend_room_state SET last_log_id = ?, observed_at = ?
              WHERE room_id = ? AND source_hash = ? AND last_log_id = ?",
@@ -385,6 +455,94 @@ impl StateStore {
         }
         transaction.commit()?;
         Ok(created)
+    }
+
+    /// Drop handed-off messages that are too old or whose room is no longer chosen.
+    pub fn purge_backend_messages(
+        &self,
+        handoff_room_ids: &[String],
+        retention_minutes: i64,
+    ) -> Result<usize> {
+        let cutoff = unix_time() - retention_minutes as f64 * 60.0;
+        Ok(self.connection.execute(
+            "DELETE FROM backend_messages
+             WHERE created_at < ? OR room_id NOT IN (SELECT value FROM json_each(?))",
+            params![cutoff, json!(handoff_room_ids).to_string()],
+        )?)
+    }
+
+    /// The oldest attachment whose time to be read has come.
+    pub fn due_attachment(&self, now: f64) -> Result<Option<PendingAttachment>> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT rowid, name, urls_json, tries FROM backend_attachments
+                 WHERE next_try_at <= ? ORDER BY next_try_at, log_id LIMIT 1",
+                [now],
+                |row| {
+                    Ok(PendingAttachment {
+                        row: row.get(0)?,
+                        name: row.get(1)?,
+                        urls: serde_json::from_str(&row.get::<_, String>(2)?).unwrap_or_default(),
+                        tries: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn postpone_attachment(&self, attachment: &PendingAttachment, until: f64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE backend_attachments SET tries = tries + 1, next_try_at = ? WHERE rowid = ?",
+            params![until, attachment.row],
+        )?;
+        Ok(())
+    }
+
+    /// Hand over the text found in an attachment, if any, and forget where the attachment was.
+    ///
+    /// The text gets the id of its message with a minus sign, which KakaoTalk never uses.
+    pub fn finish_attachment(
+        &mut self,
+        attachment: &PendingAttachment,
+        text: Option<&str>,
+    ) -> Result<()> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(text) = text {
+            transaction.execute(
+                "INSERT OR IGNORE INTO backend_messages(
+                     room_id, source_hash, log_id, sender_role, sent_at, text, created_at
+                 ) SELECT room_id, source_hash, -log_id, sender_role, sent_at, ?, ?
+                   FROM backend_attachments WHERE rowid = ?",
+                params![text, unix_time(), attachment.row],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM backend_attachments WHERE rowid = ?",
+            [attachment.row],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn backend_message_texts(&self) -> Result<Vec<(i64, String)>> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT log_id, text FROM backend_messages ORDER BY seq")?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn purge_attachments(&self, room_ids: &[String], retention_minutes: i64) -> Result<usize> {
+        let cutoff = unix_time() - retention_minutes as f64 * 60.0;
+        Ok(self.connection.execute(
+            "DELETE FROM backend_attachments
+             WHERE created_at < ? OR room_id NOT IN (SELECT value FROM json_each(?))",
+            params![cutoff, json!(room_ids).to_string()],
+        )?)
     }
 
     pub fn update_backend_collector_status(
@@ -897,7 +1055,7 @@ mod tests {
         )];
         assert_eq!(
             state
-                .commit_backend_batch("room-a", &source_hash, 10, 12, &candidates)
+                .commit_backend_batch("room-a", &source_hash, 10, 12, &candidates, &[])
                 .unwrap(),
             1
         );
@@ -907,12 +1065,99 @@ mod tests {
         );
         assert_eq!(
             state
-                .commit_backend_batch("room-a", &source_hash, 10, 13, &candidates)
+                .commit_backend_batch("room-a", &source_hash, 10, 13, &candidates, &[])
                 .unwrap_err()
                 .code(),
             "backend_cursor_race"
         );
         assert_eq!(state.pending_schedule_candidates(20).unwrap().len(), 1);
+    }
+
+    fn record(log_id: i64, text: &str) -> BackendRecord {
+        BackendRecord {
+            log_id,
+            sender: "other",
+            sent_at: 1_700_000_000 + log_id,
+            text: text.to_owned(),
+            is_text: true,
+            is_cut: false,
+            attachment: None,
+        }
+    }
+
+    fn handed_off(state: &StateStore) -> Vec<(i64, String, i64, String)> {
+        state
+            .connection
+            .prepare("SELECT seq, room_id, log_id, text FROM backend_messages ORDER BY seq")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn handoff_messages_are_stored_with_the_cursor_or_not_at_all() {
+        let (_directory, mut state) = store();
+        let source_hash = "a".repeat(64);
+        state
+            .ensure_backend_cursor("room-a", &source_hash, 10)
+            .unwrap();
+        let first = [record(11, "하나"), record(12, "둘")];
+        state
+            .commit_backend_batch("room-a", &source_hash, 10, 12, &[], &first)
+            .unwrap();
+        let stored = vec![
+            (1, "room-a".to_owned(), 11, "하나".to_owned()),
+            (2, "room-a".to_owned(), 12, "둘".to_owned()),
+        ];
+        assert_eq!(handed_off(&state), stored);
+
+        let late = [record(13, "늦은 수집기")];
+        assert_eq!(
+            state
+                .commit_backend_batch("room-a", &source_hash, 10, 13, &[], &late)
+                .unwrap_err()
+                .code(),
+            "backend_cursor_race"
+        );
+        assert_eq!(handed_off(&state), stored);
+    }
+
+    #[test]
+    fn handoff_purge_drops_old_messages_and_rooms_no_longer_chosen() {
+        let (_directory, mut state) = store();
+        let source_hash = "a".repeat(64);
+        for room in ["room-a", "room-b"] {
+            state.ensure_backend_cursor(room, &source_hash, 0).unwrap();
+            let records = [record(1, "오래된 글"), record(2, "새 글")];
+            state
+                .commit_backend_batch(room, &source_hash, 0, 2, &[], &records)
+                .unwrap();
+        }
+        state
+            .connection
+            .execute(
+                "UPDATE backend_messages SET created_at = created_at - 7200 WHERE log_id = 1",
+                [],
+            )
+            .unwrap();
+        let both = ["room-a".to_owned(), "room-b".to_owned()];
+        assert_eq!(state.purge_backend_messages(&both, 180).unwrap(), 0);
+        assert_eq!(state.purge_backend_messages(&both[..1], 60).unwrap(), 3);
+        assert_eq!(
+            handed_off(&state),
+            [(2, "room-a".to_owned(), 2, "새 글".to_owned())]
+        );
+        assert_eq!(state.purge_backend_messages(&[], 60).unwrap(), 1);
+
+        // The hub reads by seq, so a purged number must never be used again.
+        state
+            .commit_backend_batch("room-a", &source_hash, 2, 3, &[], &[record(3, "다음 글")])
+            .unwrap();
+        assert_eq!(handed_off(&state)[0].0, 5);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
+use chrono::{Local, Timelike};
 use encoding_rs::EUC_KR;
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, params};
@@ -15,7 +16,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::adapters::KakaoAdapter;
-use crate::config::{AdapterKind, RoomConfig, Settings};
+use crate::config::{AdapterKind, NoOpenHours, RoomConfig, Settings};
 use crate::errors::{Error, Result};
 
 pub const SELF_SENDER: &str = "self";
@@ -32,7 +33,30 @@ pub struct BackendRecord {
     pub log_id: i64,
     pub sender: &'static str,
     pub sent_at: i64,
+    /// For anything but a plain message, a label such as `[사진]` and what KakaoTalk shows for it.
     pub text: String,
+    pub is_text: bool,
+    /// KakaoTalk stores only the start of a very long message.
+    pub is_cut: bool,
+    pub attachment: Option<Attachment>,
+}
+
+impl BackendRecord {
+    pub fn handoff_text(&self) -> String {
+        if self.is_cut {
+            format!("{}\n(글이 길어 뒷부분은 카카오톡에만 있습니다)", self.text)
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
+/// Where KakaoTalk's server keeps a photo, a set of photos or a file until it expires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// The file name. None for photos.
+    pub name: Option<String>,
+    pub urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -572,6 +596,59 @@ fn max_log_id(connection: &Connection, id_column: &str) -> Result<i64> {
     Ok(value.unwrap_or(0))
 }
 
+/// False when the row limit cut the read short, so newer rows are still waiting.
+fn caught_up(connection: &Connection, observed_through: i64) -> Result<bool> {
+    Ok(observed_through >= max_chat_log_id(connection)?)
+}
+
+/// None for system notices, deleted messages and rows with nothing to show.
+fn labelled(message_type: i64, text: &str) -> Option<String> {
+    let label = match message_type {
+        1 | 26 => "", // 26 is a reply. Its own text is in the same column.
+        2 | 27 => "[사진]",
+        3 => "[동영상]",
+        4 | 17 => "[연락처]",
+        5 => "[음성]",
+        6 | 12 | 20 | 22 | 25 => "[이모티콘]",
+        13 => "[일정]",
+        14 => "[투표]",
+        16 => "[위치]",
+        18 => "[파일]",
+        71 => "[공유]",
+        // Deleting a message adds 0x4000 to its type.
+        2..0x4000 if !text.is_empty() => "[기타]",
+        _ => return None,
+    };
+    match (label, text) {
+        ("", "") => None,
+        ("", text) => Some(text.to_owned()),
+        (label, text) if label.contains(text) => Some(label.to_owned()),
+        (label, text) => Some(format!("{label} {text}")),
+    }
+}
+
+fn attachment(message_type: i64, stored: &Value) -> Option<Attachment> {
+    let text = |key: &str| {
+        let value = stored.get(key)?.as_str()?.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    let (name, urls) = match message_type {
+        2 => (None, vec![text("url")?]),
+        27 => (
+            None,
+            stored
+                .get("imageUrls")?
+                .as_array()?
+                .iter()
+                .filter_map(|url| url.as_str().map(str::to_owned))
+                .collect(),
+        ),
+        18 => (Some(text("name")?), vec![text("url")?]),
+        _ => return None,
+    };
+    (!urls.is_empty()).then_some(Attachment { name, urls })
+}
+
 fn read_record_rows(
     mut rows: rusqlite::Rows<'_>,
     self_author_id: i64,
@@ -587,14 +664,14 @@ fn read_record_rows(
             continue;
         };
         *observed_through = (*observed_through).max(log_id);
-        if message_type != Some(1) {
-            continue;
-        }
-        let Some(author_id) = author_id else {
+        let (Some(author_id), Some(message_type)) = (author_id, message_type) else {
             continue;
         };
-        let text = text_value(row.get_ref(3)?).trim().to_owned();
-        if !text.is_empty() {
+        let text = labelled(message_type, text_value(row.get_ref(3)?).trim());
+        if let Some(text) = text {
+            let stored =
+                serde_json::from_str::<Value>(&text_value(row.get_ref(5)?)).unwrap_or(Value::Null);
+            let full_size = stored["s"].as_u64().unwrap_or(0);
             records.push(BackendRecord {
                 log_id,
                 sender: if author_id == self_author_id {
@@ -603,6 +680,11 @@ fn read_record_rows(
                     OTHER_SENDER
                 },
                 sent_at,
+                is_text: message_type == 1,
+                is_cut: message_type == 1
+                    && stored["path"].is_string()
+                    && full_size > text.len() as u64,
+                attachment: attachment(message_type, &stored),
                 text,
             });
         }
@@ -625,11 +707,17 @@ pub fn read_chat_records(
             "The stored backend cursor is ahead of the current chat database",
         ));
     }
-    let selected = [&id, &author, &kind, &message, &time]
+    let mut selected = [&id, &author, &kind, &message, &time]
         .into_iter()
         .map(|column| quote_identifier(column))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
+    // KakaoTalk spells it this way.
+    let stored = pick(
+        &table_columns(connection, "chatLogs")?,
+        &["attachement", "attachment"],
+    );
+    selected.push(stored.map_or("NULL".to_owned(), |column| quote_identifier(&column)));
+    let selected = selected.join(", ");
     let table = quote_identifier("chatLogs");
     let id_q = quote_identifier(&id);
     let kind_q = quote_identifier(&kind);
@@ -768,10 +856,16 @@ impl EphemeralV2Collector {
                 "The installed KakaoTalk version has not passed the backend safety gate",
             ));
         }
+        let no_open_hours = backend.no_open_hours;
         let chatlist_path = user_dir.join("chat_data").join("chatListInfo.edb");
         let talkuser_path = user_dir.join("TalkUserDB.edb");
-        let (mut metadata_keys, metadata_stats) =
-            recover_in_room(adapter, &selected[0].title, pid, &chatlist_path)?;
+        let (mut metadata_keys, metadata_stats) = recover_in_room(
+            adapter,
+            &selected[0].title,
+            pid,
+            &chatlist_path,
+            no_open_hours,
+        )?;
         let mut totals = metadata_stats;
         let Some(chatlist_key) = metadata_keys.remove(&chatlist_path) else {
             return Err(Error::new(
@@ -788,8 +882,13 @@ impl EphemeralV2Collector {
             Err(error)
                 if error.code() == "backend_room_mapping_ambiguous" && talkuser_path.is_file() =>
             {
-                let (mut talkuser_keys, talkuser_stats) =
-                    recover_in_room(adapter, &selected[0].title, pid, &talkuser_path)?;
+                let (mut talkuser_keys, talkuser_stats) = recover_in_room(
+                    adapter,
+                    &selected[0].title,
+                    pid,
+                    &talkuser_path,
+                    no_open_hours,
+                )?;
                 add_stats(&mut totals, talkuser_stats);
                 let Some(talkuser_key) = talkuser_keys.remove(&talkuser_path) else {
                     return Err(Error::new(
@@ -816,7 +915,8 @@ impl EphemeralV2Collector {
             let source = user_dir
                 .join("chat_data")
                 .join(format!("chatLogs_{}.edb", mapping[&room.room_id]));
-            let (mut room_keys, room_stats) = recover_in_room(adapter, &room.title, pid, &source)?;
+            let (mut room_keys, room_stats) =
+                recover_in_room(adapter, &room.title, pid, &source, no_open_hours)?;
             add_stats(&mut totals, room_stats);
             let Some(key) = room_keys.remove(&source) else {
                 return Err(Error::new(
@@ -895,7 +995,12 @@ impl EphemeralV2Collector {
             limit,
             3,
         )?;
-        self.last_signatures.insert(room_id.to_owned(), signature);
+        // Without a signature the room counts as changed, so the next cycle reads the rest.
+        if caught_up(&connection, observed_through)? {
+            self.last_signatures.insert(room_id.to_owned(), signature);
+        } else {
+            self.last_signatures.remove(room_id);
+        }
         Ok((records, observed_through))
     }
 
@@ -917,13 +1022,35 @@ fn add_stats(total: &mut RecoveryStats, next: RecoveryStats) {
     total.matched_database_count += next.matched_database_count;
 }
 
+/// Opening a room can mark its messages as read, so in the excluded hours the owner has to do it.
+fn enter_room(
+    adapter: &mut dyn KakaoAdapter,
+    title: &str,
+    no_open_hours: Option<NoOpenHours>,
+    hour: u32,
+) -> Result<()> {
+    if !no_open_hours.is_some_and(|hours| hours.contains(hour)) {
+        return adapter.begin_room_session(title);
+    }
+    adapter.enter_open_room(title).map_err(|error| {
+        if error.code() != "room_not_open" {
+            return error;
+        }
+        Error::new(
+            "backend_no_open_hours",
+            "Rooms are not opened automatically at this hour; open the watched room to continue",
+        )
+    })
+}
+
 fn recover_in_room(
     adapter: &mut dyn KakaoAdapter,
     title: &str,
     pid: u32,
     target: &Path,
+    no_open_hours: Option<NoOpenHours>,
 ) -> KeyRecoveryResult {
-    adapter.begin_room_session(title)?;
+    enter_room(adapter, title, no_open_hours, Local::now().hour())?;
     let recovered = recover_loaded_keys(pid, &[target.to_owned()]);
     let cleanup = adapter.end_room_session(title);
     match (recovered, cleanup) {
@@ -1381,7 +1508,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_includes_bounded_context_and_advances_over_non_text_rows() {
+    fn reader_includes_bounded_context_and_every_new_row() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(
             "CREATE TABLE chatLogs(id INTEGER PRIMARY KEY, authorId INTEGER, type INTEGER, message TEXT, sendAt INTEGER);
@@ -1395,8 +1522,142 @@ mod tests {
                 .iter()
                 .map(|record| (record.log_id, record.sender))
                 .collect::<Vec<_>>(),
-            vec![(1, OTHER_SENDER), (2, SELF_SENDER), (3, OTHER_SENDER)]
+            vec![
+                (1, OTHER_SENDER),
+                (2, SELF_SENDER),
+                (3, OTHER_SENDER),
+                (4, OTHER_SENDER)
+            ]
         );
+    }
+
+    /// Has one open room, and notes every attempt to open another.
+    struct Rooms {
+        open: &'static str,
+        opened: Vec<String>,
+    }
+
+    impl KakaoAdapter for Rooms {
+        fn health(&mut self) -> Result<serde_json::Map<String, Value>> {
+            unreachable!()
+        }
+        fn begin_room_session(&mut self, title: &str) -> Result<()> {
+            self.opened.push(title.to_owned());
+            Ok(())
+        }
+        fn enter_open_room(&mut self, title: &str) -> Result<()> {
+            if title == self.open {
+                return Ok(());
+            }
+            Err(Error::new("room_not_open", ""))
+        }
+        fn read_raw(&mut self, _: &str) -> Result<String> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn during_excluded_hours_only_a_room_the_owner_opened_is_used() {
+        let mut rooms = Rooms {
+            open: "열린 방",
+            opened: Vec::new(),
+        };
+        let night = Some(NoOpenHours { from: 1, until: 9 });
+        enter_room(&mut rooms, "열린 방", night, 1).unwrap();
+        let error = enter_room(&mut rooms, "닫힌 방", night, 8).unwrap_err();
+        assert_eq!(error.code(), "backend_no_open_hours");
+        assert!(rooms.opened.is_empty());
+
+        enter_room(&mut rooms, "닫힌 방", night, 9).unwrap();
+        enter_room(&mut rooms, "닫힌 방", night, 0).unwrap();
+        enter_room(&mut rooms, "닫힌 방", None, 3).unwrap();
+        assert_eq!(rooms.opened.len(), 3);
+    }
+
+    #[test]
+    fn photos_files_and_replies_are_kept_with_a_label() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE chatLogs(logId INTEGER, authorId INTEGER, type INTEGER, message TEXT, sendAt INTEGER);
+             INSERT INTO chatLogs VALUES
+               (1, 2, 1, '글', 1), (2, 2, 2, '사진', 2), (3, 2, 18, '견적서.pdf', 3), (4, 1, 26, '네 확인했습니다', 4),
+               (5, 2, 71, '공유한 제목', 5), (6, 2, 12, '', 6), (7, 2, 27, '사진 3장', 7), (8, 2, 999, '새 종류', 8),
+               (9, 2, 999, '', 9), (10, 2, 0, '{\"feedType\":4}', 10), (11, 2, 16385, '지운 글', 11), (12, 2, 1, ' ', 12);",
+        ).unwrap();
+        let (records, through) = read_chat_records(&connection, 0, 1, 20, 0).unwrap();
+        let kept = records
+            .iter()
+            .map(|r| (r.log_id, r.is_text, r.text.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kept,
+            [
+                (1, true, "글"),
+                (2, false, "[사진]"),
+                (3, false, "[파일] 견적서.pdf"),
+                (4, false, "네 확인했습니다"),
+                (5, false, "[공유] 공유한 제목"),
+                (6, false, "[이모티콘]"),
+                (7, false, "[사진] 사진 3장"),
+                (8, false, "[기타] 새 종류"),
+            ]
+        );
+        // System notices and deleted messages are passed over, not read again.
+        assert_eq!(through, 12);
+    }
+
+    #[test]
+    fn attachments_and_cut_messages_are_noticed() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            r#"CREATE TABLE chatLogs(logId INTEGER, authorId INTEGER, type INTEGER, message TEXT, sendAt INTEGER, attachement TEXT);
+             INSERT INTO chatLogs VALUES
+               (1, 2, 1, '앞부분', 1, '{"path":"/a/b.txt","s":12000}'), (2, 2, 1, '짧은 글', 2, '{}'),
+               (3, 2, 2, '사진', 3, '{"url":"https://a/1.jpg","s":5}'),
+               (4, 2, 18, '견적서.pdf', 4, '{"url":"https://a/2","name":"견적서.pdf","size":5}'),
+               (5, 2, 27, '사진 2장', 5, '{"imageUrls":["https://a/3.jpg","https://a/4.jpg"]}'),
+               (6, 2, 18, '깨진.pdf', 6, 'not json'), (7, 2, 3, '동영상', 7, '{"url":"https://a/5.mp4"}');"#,
+        ).unwrap();
+        let (records, _) = read_chat_records(&connection, 0, 1, 20, 0).unwrap();
+        assert!(records[0].is_cut && records[0].handoff_text().starts_with("앞부분\n("));
+        assert_eq!(
+            (records[0].text.as_str(), records[1].is_cut),
+            ("앞부분", false)
+        );
+        let found = records
+            .iter()
+            .map(|r| {
+                r.attachment
+                    .as_ref()
+                    .map(|a| (a.name.as_deref(), a.urls.len()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                None,
+                None,
+                Some((None, 1)),
+                Some((Some("견적서.pdf"), 1)),
+                Some((None, 2)),
+                None,
+                None
+            ]
+        );
+    }
+
+    #[test]
+    fn a_full_batch_is_not_mistaken_for_the_end_of_the_chat() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE chatLogs(id INTEGER PRIMARY KEY, authorId INTEGER, type INTEGER, message TEXT, sendAt INTEGER);
+             INSERT INTO chatLogs VALUES (1, 2, 1, 'a', 1), (2, 2, 1, 'b', 2), (3, 2, 2, 'photo', 3);",
+        ).unwrap();
+        let (_, first) = read_chat_records(&connection, 0, 1, 2, 0).unwrap();
+        assert_eq!(first, 2);
+        assert!(!caught_up(&connection, first).unwrap());
+        let (_, second) = read_chat_records(&connection, first, 1, 2, 0).unwrap();
+        assert!(caught_up(&connection, second).unwrap());
     }
 
     #[test]

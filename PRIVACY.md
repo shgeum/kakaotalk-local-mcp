@@ -16,6 +16,10 @@ Depending on enabled features, the bridge may temporarily process:
 
 The state database stores operational cursors, fingerprints, bounded events, candidate state, and idempotency records. Retention is configurable. Do not sync this state directory to cloud storage.
 
+The Rust backend watcher can also keep the text of new messages for rooms listed in `backend_collector.handoff_room_ids`, so that another program on the same computer can read them. This is off by default. The text is stored unencrypted and is deleted after `handoff_retention_minutes` (seven days by default) while the watcher runs.
+
+For rooms that are also listed in `backend_collector.attachment_text_room_ids`, the watcher finds the text in new photos and files (PDF, Word, Excel, PowerPoint, HWP, HWPX, plain text, and photos through the text recognition that comes with Windows). The file is downloaded into memory, read by a helper process on the same computer and dropped. It is never written to disk. Only the text is kept, in the same way and for the same time as message text. Until a file has been read, its name and download address are stored too. This is off by default.
+
 The project does not intentionally persist raw database keys, plaintext KakaoTalk databases, or a full transcript archive.
 
 ## Data exposed through MCP
@@ -27,7 +31,7 @@ The project does not intentionally persist raw database keys, plaintext KakaoTal
 
 ## Network behavior
 
-Network access is off by default. The optional webhook accepts only loopback destinations and requires an environment-provided signing secret. Calendar integration is a separate optional component with its own credential and authorization boundary.
+Network access is off by default. With `attachment_text_room_ids`, the watcher downloads new photos and files of those rooms over HTTPS from KakaoTalk's own file servers (`talk.kakaocdn.net` and `dn.talk.kakao.com`) and from nowhere else. It sends nothing but the address that came with the message. The optional webhook accepts only loopback destinations and requires an environment-provided signing secret. Calendar integration is a separate optional component with its own credential and authorization boundary.
 
 ## Deletion
 
