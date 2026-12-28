@@ -185,6 +185,16 @@ MCP 클라이언트의 stdio 서버 설정에서 다음 실행 파일을 등록�
 
 카카오톡 버전이 설정값과 다르면 backend watcher는 데이터 접근 전에 중단합니다.
 
+`backend_collector`에 더할 수 있는 설정입니다. 모두 기본으로 꺼져 있습니다. (Rust 판에만 있습니다)
+
+| 설정 | 하는 일 |
+| --- | --- |
+| `"handoff_room_ids": ["approved-room-one"]` | 이 방의 새 글을 상태 DB에 7일 동안 남겨, 같은 PC의 다른 프로그램이 읽게 합니다 |
+| `"attachment_text_room_ids": ["approved-room-one"]` | 이 방의 새 사진과 파일을 카카오톡 서버에서 받아 글자만 남깁니다. 원본은 디스크에 저장하지 않습니다. `handoff_room_ids`에도 있는 방이어야 합니다 |
+| `"no_open_hours": {"from": 1, "until": 9}` | 이 시간에는 방 창을 스스로 열지 않습니다 |
+
+읽을 수 있는 파일은 PDF, Word(docx), Excel(xlsx, xls), PowerPoint(pptx), 한글(hwp, hwpx), 텍스트(txt, md, csv)입니다. 사진과 스캔한 PDF는 Windows의 한국어 글자 인식을 쓰므로 틀린 글자가 섞일 수 있습니다.
+
 ## 개발 및 검증
 
 ```powershell
