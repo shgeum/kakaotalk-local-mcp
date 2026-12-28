@@ -28,3 +28,4 @@ token*.json
 .hermes/
 
 rust/target/
+rust/release/

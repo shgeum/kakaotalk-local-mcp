@@ -5,10 +5,30 @@ Python 버전을 Rust exe 하나로 옮기는 작업입니다. **읽기 전용**
 | 단계 | 내용 | 상태 |
 |---|---|---|
 | 1 | 설정, 메시지 파싱, 상태 DB, MCP 서버 | 완료 |
-| 2 | Windows 창 연동, watcher, 방 등록 명령 | 실제 PC 확인 중 |
-| 3 | backend watcher, 설치 스크립트, exe 배포 | 예정 |
+| 2 | Windows 창 연동, watcher, 방 등록 명령 | 완료, 실제 PC에서 읽기 확인 |
+| 3 | 설치와 제거 스크립트, exe 묶음 | 완료 |
 
 `config.json`과 상태 DB는 Python 버전과 같은 형식을 씁니다. `send_enabled`는 값이 올바른지만 확인하고 사용하지 않습니다.
+
+backend watcher(DB 감시)는 이 버전에 없습니다. 필요하면 Python 버전을 사용해 주세요.
+
+## 설치
+
+받은 압축을 풀고 그 폴더에서 PowerShell을 열어 실행합니다. 관리자 권한은 필요 없습니다.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+`%LOCALAPPDATA%\hermes-kakao-mcp`에 설치하고, 설정이 없으면 방이 없는 `config.json`을 만듭니다. 쓰던 설정이 있으면 `-ImportConfig C:\경로\config.json`을 붙입니다. 끝나면 나오는 `mcp_client_config`의 내용을 MCP 클라이언트 설정에 넣습니다.
+
+업데이트할 때는 MCP 클라이언트를 닫고 새 폴더에서 같은 명령을 실행합니다. 설정과 상태는 그대로 남습니다.
+
+제거할 때는 다음을 실행합니다. 설정과 상태까지 지우려면 `-RemoveData`를 붙입니다.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\hermes-kakao-mcp\uninstall.ps1"
+```
 
 ## PC에서 확인하기
 

@@ -58,10 +58,24 @@ jobs:
           bin=target/release/hermes-kakao-mcp
           if [ "$RUNNER_OS" = Windows ]; then bin="$bin.exe"; fi
           python ../tests/compare_rust.py "$bin"
-      - name: Upload the Windows exe
+      - name: Assemble the Windows release
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir release
+          cp target/release/hermes-kakao-mcp.exe scripts/*.ps1 README.md ../LICENSE ../THIRD_PARTY_NOTICES.md release/
+      - name: Install and uninstall (Windows PowerShell 5.1)
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ..\tests\test_install.ps1 release
+      - name: Install and uninstall (PowerShell 7)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ..\tests\test_install.ps1 release
+      - name: Upload the Windows release
         if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:
           name: hermes-kakao-mcp-windows
-          path: rust/target/release/hermes-kakao-mcp.exe
+          path: rust/release/
           if-no-files-found: error
