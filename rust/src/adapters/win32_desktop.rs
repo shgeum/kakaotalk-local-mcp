@@ -354,6 +354,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "replaces the Windows clipboard; run only on an isolated test desktop"]
     fn clipboard_text_round_trips() {
         let desktop = NativeDesktop::new();
         let open = || {

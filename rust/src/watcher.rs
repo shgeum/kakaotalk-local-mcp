@@ -1,5 +1,6 @@
 //! No-AI KakaoTalk change watcher.
 
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -9,8 +10,38 @@ use crate::errors::{Error, Result};
 use crate::service::KakaoService;
 use crate::webhook::deliver_event;
 
+/// A stop request stays set, including when it arrives just before the wait.
+#[derive(Default)]
+pub struct Stop {
+    requested: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl Stop {
+    pub fn request(&self) {
+        *self.requested.lock().unwrap() = true;
+        self.wake.notify_all();
+    }
+
+    pub fn requested(&self) -> bool {
+        *self.requested.lock().unwrap()
+    }
+
+    fn wait(&self, interval: Duration) -> bool {
+        let (requested, _) = self
+            .wake
+            .wait_timeout_while(self.requested.lock().unwrap(), interval, |stop| !*stop)
+            .unwrap();
+        *requested
+    }
+}
+
 /// Stop at the first failure; undelivered events stay queued for the next cycle.
-fn deliver_pending(service: &KakaoService, settings: &Settings) -> Result<Option<Value>> {
+fn deliver_pending(
+    service: &KakaoService,
+    settings: &Settings,
+    stop: &Stop,
+) -> Result<Option<Value>> {
     let Some(webhook) = &settings.webhook else {
         return Ok(None);
     };
@@ -22,6 +53,9 @@ fn deliver_pending(service: &KakaoService, settings: &Settings) -> Result<Option
     }
     let mut delivered = Vec::new();
     for event in service.pending_events()? {
+        if stop.requested() {
+            break;
+        }
         if let Err(error) = deliver_event(webhook, &event, &secret) {
             return Ok(Some(json!({
                 "enabled": true, "delivered": delivered.len(), "error": error.code(),
@@ -73,13 +107,30 @@ pub fn run(
     settings: Settings,
     room_ids: Vec<String>,
     once: bool,
-    mut report: impl FnMut(&Value),
+    stop: &Stop,
+    report: impl FnMut(&Value),
 ) -> Result<bool> {
     let selected = select_rooms(&settings, room_ids)?;
     let mut service = KakaoService::from_settings(settings.clone())?;
+    run_cycles(&settings, &mut service, &selected, once, stop, report)
+}
+
+pub(crate) fn run_cycles(
+    settings: &Settings,
+    service: &mut KakaoService,
+    selected: &[String],
+    once: bool,
+    stop: &Stop,
+    mut report: impl FnMut(&Value),
+) -> Result<bool> {
     loop {
         let mut observed = Vec::new();
-        for room_id in &selected {
+        for room_id in selected {
+            // Never interrupt an observation between opening a room and
+            // putting back the clipboard, window and previous foreground.
+            if stop.requested() {
+                break;
+            }
             observed.push(match service.observe_room(room_id) {
                 Ok(result) => result,
                 Err(error @ Error::Bridge(_)) => {
@@ -90,16 +141,21 @@ pub fn run(
                 Err(error) => return Err(error),
             });
         }
-        let all_ok = observed.iter().all(|result| result["ok"] == true);
+        if observed.is_empty() {
+            return Ok(false);
+        }
+        let all_ok =
+            observed.len() == selected.len() && observed.iter().all(|result| result["ok"] == true);
         let mut output = json!({"observed": observed});
-        if let Some(delivery) = deliver_pending(&service, &settings)? {
+        if !stop.requested()
+            && let Some(delivery) = deliver_pending(service, settings, stop)?
+        {
             output["webhook"] = delivery;
         }
         report(&output);
-        if once {
+        if once || stop.wait(Duration::from_secs_f64(settings.watch_interval_seconds)) {
             return Ok(all_ok);
         }
-        std::thread::sleep(Duration::from_secs_f64(settings.watch_interval_seconds));
     }
 }
 
@@ -129,7 +185,8 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let settings = settings(&directory);
         let mut reports = Vec::new();
-        let all_ok = run(settings.clone(), Vec::new(), true, |report| {
+        let stop = Stop::default();
+        let all_ok = run(settings.clone(), Vec::new(), true, &stop, |report| {
             reports.push(report.clone());
         });
         assert!(!all_ok.unwrap());
@@ -137,14 +194,46 @@ mod tests {
         assert_eq!(reports[0]["observed"][1]["error"], "room_not_open");
         assert_eq!(reports[0]["observed"][1]["room_id"], "closed");
         assert_eq!(reports[0]["webhook"]["error"], "webhook_secret_missing");
-        assert!(run(settings, vec!["ready".to_owned()], true, |_| {}).unwrap());
+        assert!(run(settings, vec!["ready".to_owned()], true, &stop, |_| {}).unwrap());
+    }
+
+    #[test]
+    fn stop_before_first_room_does_no_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let stop = Stop::default();
+        stop.request();
+        stop.request();
+        let result = run(settings(&directory), Vec::new(), false, &stop, |_| {
+            panic!("must not start a cycle");
+        });
+        assert!(!result.unwrap());
+    }
+
+    #[test]
+    fn stop_wakes_the_interval_wait() {
+        let stop = Stop::default();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                stop.request();
+            });
+            let started = std::time::Instant::now();
+            assert!(stop.wait(Duration::from_secs(5)));
+            assert!(started.elapsed() < Duration::from_secs(3));
+        });
     }
 
     #[test]
     fn rooms_without_my_name_are_refused() {
         let directory = tempfile::tempdir().unwrap();
         for room_id in ["unnamed", "missing"] {
-            let result = run(settings(&directory), vec![room_id.to_owned()], true, |_| {});
+            let result = run(
+                settings(&directory),
+                vec![room_id.to_owned()],
+                true,
+                &Stop::default(),
+                |_| {},
+            );
             assert_eq!(result.unwrap_err().code(), "room_not_watch_ready");
         }
     }

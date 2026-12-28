@@ -46,6 +46,7 @@ struct World {
     /// Listed formats whose data cannot be read.
     unreadable: Vec<u32>,
     clipboard_reads: usize,
+    stop_on_clear: Option<Arc<crate::watcher::Stop>>,
     sequence: u32,
     opened_titles: Vec<String>,
     scroll: usize,
@@ -304,6 +305,11 @@ impl Desktop for FakeDesktop {
         self.with(|world| {
             world.sequence += 1;
             world.clipboard = contents.to_vec();
+            if contents.is_empty()
+                && let Some(stop) = world.stop_on_clear.take()
+            {
+                stop.request();
+            }
         });
         true
     }
@@ -483,6 +489,52 @@ fn formatted_text_is_put_back_after_reading() {
                 (MARKER, Vec::new()),
             ]
         );
+    });
+}
+
+#[test]
+fn interrupt_during_copy_finishes_cleanup_before_stopping() {
+    use crate::{config::load_settings, service::KakaoService, watcher};
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("config.json");
+    let config = json!({
+        "rooms": [
+            {"id":"first", "title":"첫째", "my_name":"나"},
+            {"id":"second", "title":"둘째", "my_name":"나"},
+        ],
+        "webhook": {"url":"http://127.0.0.1:1/", "secret_env":"HERMES_TEST_UNSET_SECRET"},
+    });
+    std::fs::write(&path, config.to_string()).unwrap();
+    let settings = load_settings(Some(&path)).unwrap();
+    let (adapter, desktop) = fixture(&["첫째", "둘째"]);
+    let stop = Arc::new(watcher::Stop::default());
+    desktop.with(|world| {
+        copy_rich_text(world);
+        world.stop_on_clear = Some(Arc::clone(&stop));
+    });
+    let mut service = KakaoService::new(settings.clone(), Box::new(adapter)).unwrap();
+    let mut reports = Vec::new();
+    watcher::run_cycles(
+        &settings,
+        &mut service,
+        &["first".into(), "second".into()],
+        false,
+        &stop,
+        |report| reports.push(report.clone()),
+    )
+    .unwrap();
+    assert!(stop.requested());
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0]["observed"].as_array().unwrap().len(), 1);
+    assert_eq!(reports[0]["observed"][0]["ok"], true);
+    assert!(reports[0].get("webhook").is_none());
+    desktop.with(|world| {
+        assert_eq!(world.opened_titles, ["첫째"]);
+        assert!(!world.is_open("첫째"));
+        assert_eq!(world.foreground, OTHER_APP);
+        assert_eq!(world.clipboard[0], (HTML, b"<b>keep me</b>".to_vec()));
+        assert_eq!(world.clipboard[1], (CF_UNICODETEXT, b"keep me".to_vec()));
     });
 }
 

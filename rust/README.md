@@ -1,12 +1,6 @@
 # KakaoTalk Local MCP, Rust 버전
 
-Python 버전을 Rust exe 하나로 옮기는 작업입니다. **읽기 전용**이라 메시지를 보내는 기능과 도구가 없습니다.
-
-| 단계 | 내용 | 상태 |
-|---|---|---|
-| 1 | 설정, 메시지 파싱, 상태 DB, MCP 서버 | 완료 |
-| 2 | Windows 창 연동, watcher, 방 등록 명령 | 완료, 실제 PC에서 읽기 확인 |
-| 3 | 설치와 제거 스크립트, exe 묶음 | 완료 |
+Windows x64에서 Python 설치 없이 exe 하나로 실행합니다. MCP 도구는 8개이며 카카오톡 메시지는 **읽기 전용**입니다. 채팅방을 열면 메시지가 읽음으로 표시될 수 있습니다.
 
 `config.json`과 상태 DB는 Python 버전과 같은 형식을 씁니다. `send_enabled`는 값이 올바른지만 확인하고 사용하지 않습니다.
 
@@ -14,7 +8,7 @@ backend watcher(DB 감시)는 이 버전에 없습니다. 필요하면 [Python �
 
 ## 설치
 
-받은 압축을 풀고 그 폴더에서 PowerShell을 열어 실행합니다. 관리자 권한은 필요 없습니다.
+Windows x64용 ZIP 파일을 풀고 그 폴더에서 PowerShell을 열어 실행합니다. 관리자 권한은 필요 없습니다. 실행 파일에는 코드 서명이 없습니다.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\install.ps1
@@ -41,6 +35,17 @@ $dir = "$env:LOCALAPPDATA\hermes-kakao-mcp"
 
 새 메시지 감시도 쓰려면 카카오톡에 보이는 내 이름을 `--my-name`으로 함께 적습니다. `-UseConfig`로 설치했다면 `--config`에 그 파일의 경로를 적습니다.
 
+## 새 메시지 감시하기
+
+아래 명령은 `family` 방만 감시합니다. 첫 실행에서는 현재 대화의 지문을 기준으로 저장하고 이후 새 메시지만 처리합니다. 한 번만 확인하려면 `--once`를 붙입니다.
+
+```powershell
+$dir = "$env:LOCALAPPDATA\hermes-kakao-mcp"
+& "$dir\hermes-kakao-mcp.exe" --config "$dir\config.json" watch --room family
+```
+
+`Ctrl+C`를 누르면 대기 중에는 바로 종료합니다. 방을 읽는 중이면 현재 방의 클립보드와 창을 복구한 뒤 다음 방으로 넘어가지 않고 종료합니다. 종료 코드는 `130`입니다. 작업 관리자에서 강제로 종료하면 복구하지 못할 수 있습니다.
+
 ## Python 버전의 DB 감시와 함께 쓰기
 
 채팅방 읽기와 MCP 서버는 Rust exe가, DB 감시는 Python 버전이 맡습니다. 두 프로그램이 같은 `config.json`과 상태 DB를 씁니다.
@@ -62,27 +67,29 @@ $dir = "$env:LOCALAPPDATA\hermes-kakao-mcp"
 
 카카오톡에 로그인한 상태에서 PowerShell을 열고 exe가 있는 폴더에서 실행합니다. `나와의 채팅`으로 확인하는 것을 권장합니다. 읽는 동안에는 카카오톡 창이 잠깐 앞으로 나오므로 키보드와 마우스를 쓰지 말아 주세요. 닫힌 방을 읽으면 창이 잠깐 열려 메시지가 읽음으로 표시됩니다.
 
-1. 빈 설정을 만듭니다.
+1. 기존 설정을 덮어쓰지 않도록 별도 테스트 설정을 만듭니다.
 
    ```powershell
-   '{"adapter": "win32", "rooms": []}' | Set-Content -Encoding ascii config.json
+   $testDir = New-Item -ItemType Directory -Path (Join-Path $env:TEMP ("kakao-" + [guid]::NewGuid()))
+   $testConfig = Join-Path $testDir.FullName "config.json"
+   '{"adapter": "win32", "rooms": []}' | Set-Content -Encoding ascii $testConfig
    ```
 
 2. `나와의 채팅`을 별도 창으로 하나만 열고 등록합니다. 방 제목은 출력하지 않습니다.
 
    ```powershell
-   .\hermes-kakao-mcp.exe --config config.json adopt-open-room --room-id self-test --self-chat
+   .\hermes-kakao-mcp.exe --config $testConfig adopt-open-room --room-id self-test --self-chat
    ```
 
-3. 텍스트를 하나 복사해 둔 뒤 속도와 결과를 확인합니다. 메시지 내용은 출력하지 않습니다.
+3. 서식이 있는 텍스트를 복사해 둔 뒤 속도와 결과를 확인합니다. 메시지 내용은 출력하지 않습니다.
 
    ```powershell
-   .\hermes-kakao-mcp.exe --config config.json measure-room --room-id self-test
+   .\hermes-kakao-mcp.exe --config $testConfig measure-room --room-id self-test
    ```
 
 4. 채팅창을 닫고 3번을 한 번 더 실행합니다. 이번에는 방을 검색해서 여는 과정까지 확인합니다.
 
-`same_result`가 `true`이고 `errors`가 모두 비어 있으면 정상입니다. `fast`는 새 대기 방식, `careful`은 Python 버전과 같은 대기 시간입니다. 복사해 둔 텍스트가 그대로 붙여넣어지는지도 확인해 주세요.
+`same_result`가 `true`이고 `errors`가 모두 비어 있으면 정상입니다. `fast`는 새 대기 방식, `careful`은 Python 버전과 같은 대기 시간입니다. 복사해 둔 텍스트와 서식이 그대로 붙여넣어지는지도 확인해 주세요. 검사가 끝나면 방 제목이 들어 있는 테스트 폴더(`$testDir.FullName`)를 삭제하세요.
 
 ## 클립보드
 
@@ -98,13 +105,28 @@ $dir = "$env:LOCALAPPDATA\hermes-kakao-mcp"
 
 ```bash
 cd rust
-cargo build --release
-cargo test
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --locked --release
 ```
+
+실제 Windows 클립보드를 비우는 테스트는 기본 검사에서 제외합니다. Windows CI에서는 일회용 환경에서 따로 실행합니다.
 
 Python 버전과 같은 요청을 보내 응답을 비교하려면 저장소 루트에서 실행합니다.
 
 ```bash
-python -m pip install -e .
-python tests/compare_rust.py rust/target/release/hermes-kakao-mcp
+python -m pip install -e ".[dev]"
+python tests/compare_rust.py rust/target/release/hermes-kakao-mcp.exe
 ```
+
+### Windows 배포용 묶음 만들기
+
+Windows x64 MSVC 도구 모음과 PowerShell 7.3 이상에서 저장소 루트를 기준으로 실행합니다. `rust/release`가 이미 있으면 `-Destination`으로 새 폴더를 지정하세요.
+
+```powershell
+rustup component add rust-docs
+pwsh -File .\rust\scripts\package.ps1
+```
+
+배포할 때는 생성된 폴더 전체를 압축합니다. `RUST-LICENSES.txt`에는 Windows 의존성과 SQLite의 고지가, `COPYRIGHT-library.html`에는 빌드에 사용한 Rust 표준 라이브러리의 고지가 들어 있습니다.

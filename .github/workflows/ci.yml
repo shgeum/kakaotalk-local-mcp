@@ -49,8 +49,18 @@ jobs:
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Tests
         run: cargo test --locked
+      - name: Native clipboard round trip on the disposable Windows runner
+        if: runner.os == 'Windows'
+        run: cargo test --locked --lib clipboard_text_round_trips -- --ignored
       - name: Release build
+        if: runner.os != 'Windows'
         run: cargo build --locked --release
+      - name: Build and assemble the Windows release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          rustup component add rust-docs
+          ./scripts/package.ps1
       - name: Compare with the Python edition
         shell: bash
         run: |
@@ -58,12 +68,6 @@ jobs:
           bin=target/release/hermes-kakao-mcp
           if [ "$RUNNER_OS" = Windows ]; then bin="$bin.exe"; fi
           python ../tests/compare_rust.py "$bin"
-      - name: Assemble the Windows release
-        if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          mkdir release
-          cp target/release/hermes-kakao-mcp.exe scripts/*.ps1 README.md ../LICENSE ../THIRD_PARTY_NOTICES.md release/
       - name: Install and uninstall (Windows PowerShell 5.1)
         if: runner.os == 'Windows'
         shell: powershell

@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand};
@@ -244,6 +245,22 @@ fn finish(result: Result<ExitCode>) -> ExitCode {
     }
 }
 
+fn watch(config: Option<&Path>, rooms: Vec<String>, once: bool) -> Result<ExitCode> {
+    let settings = load_settings(config)?;
+    let stop = Arc::new(watcher::Stop::default());
+    let signal = Arc::clone(&stop);
+    ctrlc::set_handler(move || signal.request())
+        .map_err(|error| Error::Internal(Box::new(error)))?;
+    let all_ok = watcher::run(settings, rooms, once, &stop, |cycle| println!("{cycle}"))?;
+    Ok(if stop.requested() {
+        ExitCode::from(130)
+    } else if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(2)
+    })
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
@@ -254,19 +271,7 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Command::Watch { rooms, once } => finish(
-            load_settings(cli.config.as_deref())
-                .and_then(|settings| {
-                    watcher::run(settings, rooms, once, |cycle| println!("{cycle}"))
-                })
-                .map(|all_ok| {
-                    if all_ok {
-                        ExitCode::SUCCESS
-                    } else {
-                        ExitCode::from(2)
-                    }
-                }),
-        ),
+        Command::Watch { rooms, once } => finish(watch(cli.config.as_deref(), rooms, once)),
         command => finish(report(command, cli.config.as_deref()).map(|value| {
             print_json(value);
             ExitCode::SUCCESS
