@@ -134,16 +134,11 @@ pub fn decrypt_wal_page(encrypted_page: &[u8], key: &[u8], page_number: u32) -> 
         return Ok(page);
     }
     let legacy = aes_cbc_decrypt(key, iv, &encrypted_page[16..usable])?;
-    if legacy.starts_with(SQLITE_MAGIC) {
-        let mut page = Zeroizing::new(Vec::with_capacity(PAGE_SIZE));
-        page.extend_from_slice(SQLITE_MAGIC);
-        page.extend_from_slice(&legacy);
-        page.resize(PAGE_SIZE, 0);
-        return Ok(page);
-    }
-    Err(format_error(
-        "WAL page 1 did not decrypt to a SQLite header",
-    ))
+    let mut page = Zeroizing::new(Vec::with_capacity(PAGE_SIZE));
+    page.extend_from_slice(SQLITE_MAGIC);
+    page.extend_from_slice(&legacy);
+    page.resize(PAGE_SIZE, 0);
+    Ok(page)
 }
 
 fn wal_checksum(data: &[u8], little_endian: bool, mut checksum: (u32, u32)) -> Result<(u32, u32)> {
@@ -491,6 +486,25 @@ mod tests {
         assert_eq!(database_pages, Some(2));
         assert_eq!(&plain[PAGE_SIZE..PAGE_SIZE * 2], replacement.as_slice());
         assert_eq!(u32::from_be_bytes(plain[28..32].try_into().unwrap()), 2);
+    }
+
+    #[test]
+    fn legacy_wal_page_one_restores_sqlite_header_after_database_salt() {
+        let original = plain_page(1, 0);
+        let encrypted = encrypt_page(&original, 1, false);
+
+        let decrypted = decrypt_wal_page(&encrypted, &KEY, 1).unwrap();
+
+        assert_eq!(&decrypted[..16], SQLITE_MAGIC);
+        assert_eq!(
+            &decrypted[16..PAGE_SIZE - RESERVE_BYTES],
+            &original[16..PAGE_SIZE - RESERVE_BYTES]
+        );
+        assert!(
+            decrypted[PAGE_SIZE - RESERVE_BYTES..]
+                .iter()
+                .all(|&byte| byte == 0)
+        );
     }
 
     #[test]
