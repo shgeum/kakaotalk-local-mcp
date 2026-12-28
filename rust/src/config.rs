@@ -87,6 +87,8 @@ pub struct BackendCollectorConfig {
     /// Rooms whose new messages are kept in the local state for another local program to read.
     pub handoff_room_ids: Vec<String>,
     pub handoff_retention_minutes: i64,
+    /// Rooms whose photos and files are downloaded to read the text in them.
+    pub attachment_text_room_ids: Vec<String>,
     /// Hours in which the watcher must not open a chat room by itself.
     pub no_open_hours: Option<NoOpenHours>,
 }
@@ -452,22 +454,32 @@ fn parse_backend(
             "An enabled backend_collector requires the win32 adapter",
         ));
     }
-    let handoff_room_ids: Vec<String> = match raw.get("handoff_room_ids") {
-        None => Some(Vec::new()),
-        Some(value) => value.as_array().and_then(|ids| {
+    let chosen = |key: &str, from: &[String], from_name: &str| -> Result<Vec<String>> {
+        match raw.get(key) {
+            None => Some(Vec::new()),
+            Some(value) => value.as_array().and_then(|ids| {
+                ids.iter()
+                    .map(|id| id.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            }),
+        }
+        .filter(|ids| {
             ids.iter()
-                .map(|id| id.as_str().map(str::to_owned))
-                .collect::<Option<Vec<_>>>()
-        }),
-    }
-    .filter(|ids| {
-        ids.iter()
-            .enumerate()
-            .all(|(index, id)| room_ids.contains(id) && !ids[..index].contains(id))
-    })
-    .ok_or_else(|| {
-        Error::config("backend_collector.handoff_room_ids must be unique ids from room_ids")
-    })?;
+                .enumerate()
+                .all(|(index, id)| from.contains(id) && !ids[..index].contains(id))
+        })
+        .ok_or_else(|| {
+            Error::config(format!(
+                "backend_collector.{key} must be unique ids from {from_name}"
+            ))
+        })
+    };
+    let handoff_room_ids = chosen("handoff_room_ids", &room_ids, "room_ids")?;
+    let attachment_text_room_ids = chosen(
+        "attachment_text_room_ids",
+        &handoff_room_ids,
+        "handoff_room_ids",
+    )?;
     let hour = |value: Option<&Value>| {
         value
             .and_then(Value::as_u64)
@@ -497,6 +509,7 @@ fn parse_backend(
         expected_client_version: expected_client_version.to_owned(),
         handoff_room_ids,
         handoff_retention_minutes: bounded_int(raw, "handoff_retention_minutes", 10080, 60, 43200)?,
+        attachment_text_room_ids,
         no_open_hours,
     })
 }
@@ -732,6 +745,19 @@ mod tests {
         assert!(
             message(config(json!({"handoff_retention_minutes": 1})))
                 .contains("handoff_retention_minutes")
+        );
+        // Downloading is chosen separately, and only for a room that is handed over.
+        assert!(chosen.attachment_text_room_ids.is_empty());
+        assert!(
+            message(config(json!({"attachment_text_room_ids": ["room-one"]})))
+                .contains("attachment_text_room_ids")
+        );
+        assert_eq!(
+            backend(
+                json!({"handoff_room_ids": ["room-one"], "attachment_text_room_ids": ["room-one"]})
+            )
+            .attachment_text_room_ids,
+            ["room-one"]
         );
     }
 

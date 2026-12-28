@@ -36,6 +36,27 @@ pub struct BackendRecord {
     /// For anything but a plain message, a label such as `[사진]` and what KakaoTalk shows for it.
     pub text: String,
     pub is_text: bool,
+    /// KakaoTalk stores only the start of a very long message.
+    pub is_cut: bool,
+    pub attachment: Option<Attachment>,
+}
+
+impl BackendRecord {
+    pub fn handoff_text(&self) -> String {
+        if self.is_cut {
+            format!("{}\n(글이 길어 뒷부분은 카카오톡에만 있습니다)", self.text)
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
+/// Where KakaoTalk's server keeps a photo, a set of photos or a file until it expires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    /// The file name. None for photos.
+    pub name: Option<String>,
+    pub urls: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -606,6 +627,28 @@ fn labelled(message_type: i64, text: &str) -> Option<String> {
     }
 }
 
+fn attachment(message_type: i64, stored: &Value) -> Option<Attachment> {
+    let text = |key: &str| {
+        let value = stored.get(key)?.as_str()?.trim();
+        (!value.is_empty()).then(|| value.to_owned())
+    };
+    let (name, urls) = match message_type {
+        2 => (None, vec![text("url")?]),
+        27 => (
+            None,
+            stored
+                .get("imageUrls")?
+                .as_array()?
+                .iter()
+                .filter_map(|url| url.as_str().map(str::to_owned))
+                .collect(),
+        ),
+        18 => (Some(text("name")?), vec![text("url")?]),
+        _ => return None,
+    };
+    (!urls.is_empty()).then_some(Attachment { name, urls })
+}
+
 fn read_record_rows(
     mut rows: rusqlite::Rows<'_>,
     self_author_id: i64,
@@ -626,6 +669,9 @@ fn read_record_rows(
         };
         let text = labelled(message_type, text_value(row.get_ref(3)?).trim());
         if let Some(text) = text {
+            let stored =
+                serde_json::from_str::<Value>(&text_value(row.get_ref(5)?)).unwrap_or(Value::Null);
+            let full_size = stored["s"].as_u64().unwrap_or(0);
             records.push(BackendRecord {
                 log_id,
                 sender: if author_id == self_author_id {
@@ -634,8 +680,12 @@ fn read_record_rows(
                     OTHER_SENDER
                 },
                 sent_at,
-                text,
                 is_text: message_type == 1,
+                is_cut: message_type == 1
+                    && stored["path"].is_string()
+                    && full_size > text.len() as u64,
+                attachment: attachment(message_type, &stored),
+                text,
             });
         }
     }
@@ -657,11 +707,17 @@ pub fn read_chat_records(
             "The stored backend cursor is ahead of the current chat database",
         ));
     }
-    let selected = [&id, &author, &kind, &message, &time]
+    let mut selected = [&id, &author, &kind, &message, &time]
         .into_iter()
         .map(|column| quote_identifier(column))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .collect::<Vec<_>>();
+    // KakaoTalk spells it this way.
+    let stored = pick(
+        &table_columns(connection, "chatLogs")?,
+        &["attachement", "attachment"],
+    );
+    selected.push(stored.map_or("NULL".to_owned(), |column| quote_identifier(&column)));
+    let selected = selected.join(", ");
     let table = quote_identifier("chatLogs");
     let id_q = quote_identifier(&id);
     let kind_q = quote_identifier(&kind);
@@ -1548,6 +1604,46 @@ mod tests {
         );
         // System notices and deleted messages are passed over, not read again.
         assert_eq!(through, 12);
+    }
+
+    #[test]
+    fn attachments_and_cut_messages_are_noticed() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            r#"CREATE TABLE chatLogs(logId INTEGER, authorId INTEGER, type INTEGER, message TEXT, sendAt INTEGER, attachement TEXT);
+             INSERT INTO chatLogs VALUES
+               (1, 2, 1, '앞부분', 1, '{"path":"/a/b.txt","s":12000}'), (2, 2, 1, '짧은 글', 2, '{}'),
+               (3, 2, 2, '사진', 3, '{"url":"https://a/1.jpg","s":5}'),
+               (4, 2, 18, '견적서.pdf', 4, '{"url":"https://a/2","name":"견적서.pdf","size":5}'),
+               (5, 2, 27, '사진 2장', 5, '{"imageUrls":["https://a/3.jpg","https://a/4.jpg"]}'),
+               (6, 2, 18, '깨진.pdf', 6, 'not json'), (7, 2, 3, '동영상', 7, '{"url":"https://a/5.mp4"}');"#,
+        ).unwrap();
+        let (records, _) = read_chat_records(&connection, 0, 1, 20, 0).unwrap();
+        assert!(records[0].is_cut && records[0].handoff_text().starts_with("앞부분\n("));
+        assert_eq!(
+            (records[0].text.as_str(), records[1].is_cut),
+            ("앞부분", false)
+        );
+        let found = records
+            .iter()
+            .map(|r| {
+                r.attachment
+                    .as_ref()
+                    .map(|a| (a.name.as_deref(), a.urls.len()))
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            found,
+            [
+                None,
+                None,
+                Some((None, 1)),
+                Some((Some("견적서.pdf"), 1)),
+                Some((None, 2)),
+                None,
+                None
+            ]
+        );
     }
 
     #[test]
