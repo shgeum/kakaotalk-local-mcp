@@ -176,14 +176,20 @@ fn measure(settings: &Settings, room_id: &str, rounds: u32) -> Result<Value> {
                     times.push(started.elapsed().as_millis() as u64);
                     results.push(result);
                 }
-                Err(error @ Error::Bridge(_)) => errors.push(error.code()),
+                Err(Error::Bridge(error)) => errors.push(match error.details.get("formats") {
+                    Some(formats) => json!({"error": error.code, "formats": formats}),
+                    None => json!(error.code),
+                }),
                 Err(error) => return Err(error),
             }
         }
     }
-    let same = results
-        .windows(2)
-        .all(|pair| pair[0]["fingerprint"] == pair[1]["fingerprint"]);
+    // Unknown, rather than true, when there is nothing to compare.
+    let same = (results.len() > 1).then(|| {
+        results
+            .windows(2)
+            .all(|pair| pair[0]["fingerprint"] == pair[1]["fingerprint"])
+    });
     let mut report = json!({
         "ok": !results.is_empty(),
         "room_id": room_id,

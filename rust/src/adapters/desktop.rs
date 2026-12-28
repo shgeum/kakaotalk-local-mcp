@@ -3,6 +3,9 @@ use std::time::Duration;
 /// A native window handle. Zero means "no window".
 pub type Window = isize;
 
+/// One clipboard format and its bytes.
+pub type ClipboardItem = (u32, Vec<u8>);
+
 /// The Windows calls the KakaoTalk adapter is allowed to make.
 ///
 /// Keeping them behind a trait lets the adapter's safety rules be tested
@@ -43,11 +46,17 @@ pub trait Desktop: Send {
 
     fn open_clipboard(&self) -> bool;
     fn close_clipboard(&self);
-    /// Requires an open clipboard, like the two methods below.
+    /// In the owner's order of preference. Requires an open clipboard, like
+    /// `clipboard_text`, `clipboard_data` and `replace_clipboard`.
     fn clipboard_formats(&self) -> Vec<u32>;
+    /// The registered name, or nothing for a format built into Windows.
+    fn format_name(&self, format: u32) -> String;
     fn clipboard_text(&self) -> Option<String>;
-    /// Empty the clipboard, then store `text` if there is any.
-    fn replace_clipboard(&self, text: Option<&str>) -> bool;
+    /// The bytes stored for `format`. Only valid for formats that hold a plain
+    /// memory block, which excludes images and other handles.
+    fn clipboard_data(&self, format: u32) -> Option<Vec<u8>>;
+    /// Empty the clipboard, then store `contents` in order.
+    fn replace_clipboard(&self, contents: &[ClipboardItem]) -> bool;
     /// Changes whenever any program changes the clipboard.
     fn clipboard_sequence(&self) -> u32;
 

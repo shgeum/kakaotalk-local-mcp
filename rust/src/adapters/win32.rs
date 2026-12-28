@@ -10,7 +10,7 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 
 use super::KakaoAdapter;
-use super::desktop::{Desktop, Window};
+use super::desktop::{ClipboardItem, Desktop, Window};
 use crate::errors::{Error, Result};
 use crate::text::strip;
 
@@ -47,6 +47,35 @@ const VK_END: u8 = 0x23;
 /// CF_TEXT, CF_OEMTEXT, CF_UNICODETEXT and CF_LOCALE.
 const SAFE_TEXT_FORMATS: [u32; 4] = [1, 7, 13, 16];
 const CF_UNICODETEXT: u32 = 13;
+/// Registered formats that accompany copied text as a plain memory block, so
+/// their bytes can be saved and put back.
+const RICH_TEXT_FORMATS: [&str; 14] = [
+    "HTML Format",
+    "Rich Text Format",
+    "Rich Text Format Without Objects",
+    "RTF As Text",
+    "Chromium internal source URL",
+    "Chromium internal source RFH token",
+    "Chromium Web Custom MIME Data Format",
+    "text/html",
+    "text/_moz_htmlcontext",
+    "text/_moz_htmlinfo",
+    "text/x-moz-url-priv",
+    "CanIncludeInClipboardHistory",
+    "CanUploadToCloudClipboard",
+    "ClipboardHistoryItemId",
+];
+/// Formats whose presence is the message; they often carry no data. The last
+/// two are how password managers keep text out of clipboard histories.
+const MARKER_FORMATS: [&str; 3] = [
+    "WebKit Smart Paste Format",
+    "Clipboard Viewer Ignore",
+    "ExcludeClipboardContentFromMonitorProcessing",
+];
+/// OLE's own bookkeeping. It refers to the program that copied, so it is
+/// meaningless once the clipboard has been emptied.
+const OLE_FORMATS: [&str; 2] = ["DataObject", "Ole Private Data"];
+const MAX_SAVED_CLIPBOARD: usize = 32 * 1024 * 1024;
 
 const POLL: Duration = Duration::from_millis(10);
 const CLIPBOARD_ATTEMPTS: usize = 10;
@@ -130,6 +159,18 @@ pub struct Win32KakaoAdapter {
     timing: Timing,
     /// The room this session opened, and therefore has to close.
     opened: Option<OpenedRoom>,
+}
+
+/// Windows treats format names as case-insensitive.
+fn is_named(names: &[&str], name: &str) -> bool {
+    names.iter().any(|known| known.eq_ignore_ascii_case(name))
+}
+
+fn complex_clipboard() -> Error {
+    Error::new(
+        "clipboard_complex",
+        "Clipboard contains rich or non-text data and was left untouched",
+    )
 }
 
 impl Win32KakaoAdapter {
@@ -579,43 +620,79 @@ impl Win32KakaoAdapter {
         Err(Error::new("clipboard_busy", busy_message))
     }
 
-    /// The text to put back later. `None` means that the clipboard was empty.
-    fn snapshot_clipboard(&self) -> Result<Option<String>> {
+    /// What to put back later. Empty when the clipboard was empty.
+    fn snapshot_clipboard(&self) -> Result<Vec<ClipboardItem>> {
         self.with_clipboard(
             "Could not acquire the Windows clipboard for a safe snapshot",
-            || {
-                let formats = self.desktop.clipboard_formats();
-                if formats.iter().any(|id| !SAFE_TEXT_FORMATS.contains(id)) {
-                    return Some(Err(Error::new(
-                        "clipboard_complex",
-                        "Clipboard contains rich or non-text data and was left untouched",
-                    )));
-                }
-                if formats.is_empty() {
-                    return Some(Ok(None));
-                }
-                if !formats.contains(&CF_UNICODETEXT) {
-                    return Some(Err(Error::new(
-                        "clipboard_non_text",
-                        "Clipboard contains non-text data; copy or clear text before reading KakaoTalk",
-                    )));
-                }
-                // Unreadable text is retried rather than treated as empty,
-                // because it would be lost when the clipboard is restored.
-                self.desktop.clipboard_text().map(|text| Ok(Some(text)))
-            },
+            || self.saved_clipboard(),
         )?
     }
 
-    fn set_clipboard(&self, text: Option<&str>) -> Result<()> {
+    /// `None` asks for another attempt: data that cannot be read must not be
+    /// treated as absent, because it would be lost when the clipboard is restored.
+    fn saved_clipboard(&self) -> Option<Result<Vec<ClipboardItem>>> {
+        let formats = self.desktop.clipboard_formats();
+        // Nothing is read, not even its size, until every format is known to be
+        // safe to copy.
+        let mut kept = Vec::new();
+        let mut unsupported = Vec::new();
+        for &format in &formats {
+            if format == CF_UNICODETEXT {
+                kept.push((format, false));
+            } else if !SAFE_TEXT_FORMATS.contains(&format) {
+                let name = self.desktop.format_name(format);
+                if is_named(&MARKER_FORMATS, &name) {
+                    kept.push((format, true));
+                } else if is_named(&RICH_TEXT_FORMATS, &name) {
+                    kept.push((format, false));
+                } else if !is_named(&OLE_FORMATS, &name) {
+                    unsupported.push(if name.is_empty() {
+                        format!("#{format}")
+                    } else {
+                        name
+                    });
+                }
+            }
+        }
+        if !unsupported.is_empty() {
+            return Some(Err(complex_clipboard().with_detail("formats", unsupported)));
+        }
+        if formats.is_empty() {
+            return Some(Ok(Vec::new()));
+        }
+        if !formats.contains(&CF_UNICODETEXT) {
+            return Some(Err(Error::new(
+                "clipboard_non_text",
+                "Clipboard contains non-text data; copy or clear text before reading KakaoTalk",
+            )));
+        }
+
+        let mut contents = Vec::new();
+        let mut size = 0;
+        for (format, is_marker) in kept {
+            let data = match self.desktop.clipboard_data(format) {
+                Some(data) => data,
+                None if is_marker => Vec::new(),
+                None => return None,
+            };
+            size += data.len();
+            if size > MAX_SAVED_CLIPBOARD {
+                return Some(Err(complex_clipboard()));
+            }
+            contents.push((format, data));
+        }
+        Some(Ok(contents))
+    }
+
+    fn set_clipboard(&self, contents: &[ClipboardItem]) -> Result<()> {
         self.with_clipboard("Could not acquire the Windows clipboard", || {
-            self.desktop.replace_clipboard(text).then_some(())
+            self.desktop.replace_clipboard(contents).then_some(())
         })
     }
 
     /// Select everything in the focused transcript and return the copied text.
     fn copy_transcript(&self, room: Window, transcript: Window, timing: Timing) -> Result<String> {
-        self.set_clipboard(None)?;
+        self.set_clipboard(&[])?;
         let emptied = self.desktop.clipboard_sequence();
         self.activate_and_focus(room, transcript)?;
         self.desktop.sleep(timing.after_focus);
@@ -799,7 +876,7 @@ impl KakaoAdapter for Win32KakaoAdapter {
         let room = self.find_exact_room(exact_room_title)?;
         let transcript = self.find_child(room, CHAT_LIST_CLASS)?;
         let previous_foreground = self.desktop.foreground();
-        let previous_text = self.snapshot_clipboard()?;
+        let previous_contents = self.snapshot_clipboard()?;
 
         let mut copied = self.copy_transcript(room, transcript, self.timing);
         if self.timing != Timing::CAREFUL
@@ -807,7 +884,7 @@ impl KakaoAdapter for Win32KakaoAdapter {
         {
             copied = self.copy_transcript(room, transcript, Timing::CAREFUL);
         }
-        let restored = self.set_clipboard(previous_text.as_deref());
+        let restored = self.set_clipboard(&previous_contents);
         self.restore_foreground(previous_foreground);
         restored?;
 

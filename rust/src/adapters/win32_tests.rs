@@ -41,13 +41,20 @@ struct World {
     /// Copies that come back empty before one works.
     failed_copies: usize,
     keys: Vec<(Window, Vec<u8>)>,
-    formats: Vec<u32>,
-    clipboard: String,
+    clipboard: Vec<ClipboardItem>,
+    format_names: BTreeMap<u32, &'static str>,
+    /// Listed formats whose data cannot be read.
+    unreadable: Vec<u32>,
     clipboard_reads: usize,
     sequence: u32,
     opened_titles: Vec<String>,
     scroll: usize,
     clock: Duration,
+}
+
+/// The fake clipboard keeps text as UTF-8.
+fn plain(text: &str) -> Vec<ClipboardItem> {
+    vec![(CF_UNICODETEXT, text.as_bytes().to_vec())]
 }
 
 impl World {
@@ -107,8 +114,7 @@ impl World {
                 if self.failed_copies > 0 {
                     self.failed_copies -= 1;
                 } else if let Some(text) = self.transcripts.get(&room) {
-                    self.clipboard = text.clone();
-                    self.formats = vec![CF_UNICODETEXT];
+                    self.clipboard = plain(text);
                 }
             }
             _ => {}
@@ -275,22 +281,29 @@ impl Desktop for FakeDesktop {
     }
     fn close_clipboard(&self) {}
     fn clipboard_formats(&self) -> Vec<u32> {
-        self.with(|world| world.formats.clone())
+        self.with(|world| world.clipboard.iter().map(|item| item.0).collect())
     }
-    fn clipboard_text(&self) -> Option<String> {
+    fn format_name(&self, format: u32) -> String {
         self.with(|world| {
-            world.clipboard_reads += 1;
-            world
-                .formats
-                .contains(&CF_UNICODETEXT)
-                .then(|| world.clipboard.clone())
+            let name = world.format_names.get(&format);
+            name.copied().unwrap_or_default().to_owned()
         })
     }
-    fn replace_clipboard(&self, text: Option<&str>) -> bool {
+    fn clipboard_text(&self) -> Option<String> {
+        let data = self.clipboard_data(CF_UNICODETEXT)?;
+        Some(String::from_utf8(data).unwrap())
+    }
+    fn clipboard_data(&self, format: u32) -> Option<Vec<u8>> {
+        self.with(|world| {
+            world.clipboard_reads += 1;
+            let item = world.clipboard.iter().find(|item| item.0 == format)?;
+            (!world.unreadable.contains(&format)).then(|| item.1.clone())
+        })
+    }
+    fn replace_clipboard(&self, contents: &[ClipboardItem]) -> bool {
         self.with(|world| {
             world.sequence += 1;
-            world.clipboard = text.unwrap_or_default().to_owned();
-            world.formats = text.map(|_| CF_UNICODETEXT).into_iter().collect();
+            world.clipboard = contents.to_vec();
         });
         true
     }
@@ -309,8 +322,7 @@ fn fixture(rooms: &[&'static str]) -> (Win32KakaoAdapter, FakeDesktop) {
     let mut world = World {
         rooms: rooms.to_vec(),
         foreground: OTHER_APP,
-        formats: vec![CF_UNICODETEXT, 16],
-        clipboard: "keep me".to_owned(),
+        clipboard: plain("keep me"),
         ..World::default()
     };
     world.add(MAIN, KAKAO_WINDOW_CLASS, KAKAO_MAIN_TITLE, 0, 0);
@@ -359,7 +371,7 @@ fn closed_room_is_opened_read_and_cleaned_up() {
         assert_eq!(world.opened_titles, ["가족방 🌴 2", "가족방 🌴"]);
         assert!(!world.is_open("가족방 🌴") && !world.is_open("가족방 🌴 2"));
         assert_eq!(world.windows[&SEARCH].text, "");
-        assert_eq!(world.clipboard, "keep me");
+        assert_eq!(world.clipboard, plain("keep me"));
         assert_eq!(world.foreground, OTHER_APP);
     });
     assert_keys_only_in(&desktop, &["가족방 🌴"]);
@@ -433,17 +445,79 @@ fn search_box_is_reached_from_the_friends_tab() {
     );
 }
 
+const HTML: u32 = 49161;
+const MARKER: u32 = 49162;
+const OLE: u32 = 49163;
+const UNKNOWN: u32 = 49164;
+
+fn copy_rich_text(world: &mut World) {
+    world.format_names = BTreeMap::from([
+        (HTML, "HTML FORMAT"),
+        (MARKER, "ExcludeClipboardContentFromMonitorProcessing"),
+        (OLE, "Ole Private Data"),
+        (UNKNOWN, "Embed Source"),
+    ]);
+    world.clipboard = vec![
+        (OLE, vec![1]),
+        (HTML, b"<b>keep me</b>".to_vec()),
+        (CF_UNICODETEXT, b"keep me".to_vec()),
+        (MARKER, Vec::new()),
+    ];
+    world.unreadable = vec![MARKER];
+}
+
 #[test]
-fn rich_clipboard_is_left_untouched() {
+fn formatted_text_is_put_back_after_reading() {
     let (mut adapter, desktop) = fixture(&["가족방"]);
     desktop.with(|world| {
         world.open_room("가족방");
-        world.formats = vec![CF_UNICODETEXT, 49161];
+        copy_rich_text(world);
+    });
+    assert_eq!(adapter.read_raw("가족방").unwrap(), TRANSCRIPT);
+    desktop.with(|world| {
+        assert_eq!(
+            world.clipboard,
+            [
+                (HTML, b"<b>keep me</b>".to_vec()),
+                (CF_UNICODETEXT, b"keep me".to_vec()),
+                (MARKER, Vec::new()),
+            ]
+        );
+    });
+}
+
+#[test]
+fn clipboard_that_cannot_be_put_back_is_left_untouched() {
+    // An image (CF_DIB), and a registered format that is not known to be safe.
+    for (format, name) in [(8, "#8"), (UNKNOWN, "Embed Source")] {
+        let (mut adapter, desktop) = fixture(&["가족방"]);
+        desktop.with(|world| {
+            world.open_room("가족방");
+            copy_rich_text(world);
+            world.clipboard.push((format, vec![1]));
+        });
+        let error = adapter.read_raw("가족방").unwrap_err();
+        assert_eq!(error.code(), "clipboard_complex");
+        assert_eq!(error.to_json()["details"]["formats"][0], name);
+        desktop.with(|world| {
+            assert_eq!((world.clipboard_reads, world.sequence), (0, 0));
+            assert!(world.keys.is_empty());
+        });
+    }
+}
+
+#[test]
+fn unreadable_formatting_is_not_dropped() {
+    let (mut adapter, desktop) = fixture(&["가족방"]);
+    desktop.with(|world| {
+        world.open_room("가족방");
+        copy_rich_text(world);
+        world.unreadable = vec![HTML];
     });
     let error = adapter.read_raw("가족방").unwrap_err();
-    assert_eq!(error.code(), "clipboard_complex");
+    assert_eq!(error.code(), "clipboard_busy");
     desktop.with(|world| {
-        assert_eq!((world.clipboard_reads, world.sequence), (0, 0));
+        assert_eq!(world.sequence, 0);
         assert!(world.keys.is_empty());
     });
 }
@@ -465,7 +539,7 @@ fn no_key_is_pressed_while_another_window_is_in_front() {
     assert_eq!(error.code(), "focus_failed");
     desktop.with(|world| {
         assert!(world.keys.is_empty());
-        assert_eq!(world.clipboard, "keep me");
+        assert_eq!(world.clipboard, plain("keep me"));
     });
 }
 
@@ -480,7 +554,7 @@ fn empty_copy_is_repeated_with_careful_timing() {
     desktop.with(|world| world.failed_copies = 2);
     let error = adapter.read_raw("가족방").unwrap_err();
     assert_eq!(error.code(), "empty_transcript");
-    desktop.with(|world| assert_eq!(world.clipboard, "keep me"));
+    desktop.with(|world| assert_eq!(world.clipboard, plain("keep me")));
 }
 
 #[test]

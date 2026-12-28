@@ -6,10 +6,10 @@ use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, POINT, RE
 use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
-    GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+    GetClipboardFormatNameW, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
 };
 use windows_sys::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows_sys::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
@@ -23,7 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 use windows_sys::core::BOOL;
 
-use super::desktop::{Desktop, Window};
+use super::desktop::{ClipboardItem, Desktop, Window};
 
 const CF_UNICODETEXT: u32 = 13;
 
@@ -64,6 +64,31 @@ fn client_rect(window: Window) -> RECT {
 // SAFETY, for every block below: window handles may be stale, which these
 // functions report as an error or zero. All pointers refer to live local buffers
 // whose lengths are passed along.
+/// Requires an open clipboard.
+fn store_clipboard_data(format: u32, data: &[u8]) -> bool {
+    // SAFETY: the block is large enough for the copy, and belongs to Windows
+    // once SetClipboardData succeeds.
+    unsafe {
+        // Zeroed and never empty: Windows cannot lock a block of no bytes.
+        let block = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len().max(1));
+        if block.is_null() {
+            return false;
+        }
+        let target = GlobalLock(block) as *mut u8;
+        if target.is_null() {
+            GlobalFree(block);
+            return false;
+        }
+        target.copy_from_nonoverlapping(data.as_ptr(), data.len());
+        GlobalUnlock(block);
+        if SetClipboardData(format, block as HANDLE).is_null() {
+            GlobalFree(block);
+            return false;
+        }
+        true
+    }
+}
+
 impl Desktop for NativeDesktop {
     fn find_window(&self, class_name: &str, title: &str) -> Window {
         unsafe { FindWindowW(wide(class_name).as_ptr(), wide(title).as_ptr()) as Window }
@@ -205,57 +230,51 @@ impl Desktop for NativeDesktop {
         }
     }
 
+    fn format_name(&self, format: u32) -> String {
+        let mut name = [0u16; 256];
+        // SAFETY: the buffer is writable for the length that is passed.
+        let length =
+            unsafe { GetClipboardFormatNameW(format, name.as_mut_ptr(), name.len() as i32) };
+        String::from_utf16_lossy(&name[..length.max(0) as usize])
+    }
+
     fn clipboard_text(&self) -> Option<String> {
+        let units: Vec<u16> = self
+            .clipboard_data(CF_UNICODETEXT)?
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&pair| u16::from_ne_bytes(pair))
+            .take_while(|&unit| unit != 0)
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    }
+
+    fn clipboard_data(&self, format: u32) -> Option<Vec<u8>> {
         // SAFETY: the clipboard is open, so the block stays valid until it is
         // unlocked, and reads stay inside the size that Windows reports.
         unsafe {
-            let block = GetClipboardData(CF_UNICODETEXT);
+            let block = GetClipboardData(format);
             if block.is_null() {
                 return None;
             }
-            let data = GlobalLock(block) as *const u16;
+            let data = GlobalLock(block) as *const u8;
             if data.is_null() {
                 return None;
             }
-            let units = std::slice::from_raw_parts(data, GlobalSize(block) / 2);
-            let end = units
-                .iter()
-                .position(|&unit| unit == 0)
-                .unwrap_or(units.len());
-            let text = String::from_utf16_lossy(&units[..end]);
+            let bytes = std::slice::from_raw_parts(data, GlobalSize(block)).to_vec();
             GlobalUnlock(block);
-            Some(text)
+            Some(bytes)
         }
     }
 
-    fn replace_clipboard(&self, text: Option<&str>) -> bool {
-        // SAFETY: the block is large enough for the copy, and belongs to Windows
-        // once SetClipboardData succeeds.
-        unsafe {
-            if EmptyClipboard() == 0 {
-                return false;
-            }
-            let Some(text) = text else {
-                return true;
-            };
-            let text = wide(text);
-            let block = GlobalAlloc(GMEM_MOVEABLE, text.len() * 2);
-            if block.is_null() {
-                return false;
-            }
-            let data = GlobalLock(block) as *mut u16;
-            if data.is_null() {
-                GlobalFree(block);
-                return false;
-            }
-            data.copy_from_nonoverlapping(text.as_ptr(), text.len());
-            GlobalUnlock(block);
-            if SetClipboardData(CF_UNICODETEXT, block as HANDLE).is_null() {
-                GlobalFree(block);
-                return false;
-            }
-            true
+    fn replace_clipboard(&self, contents: &[ClipboardItem]) -> bool {
+        if unsafe { EmptyClipboard() } == 0 {
+            return false;
         }
+        contents
+            .iter()
+            .all(|(format, data)| store_clipboard_data(*format, data))
     }
 
     fn clipboard_sequence(&self) -> u32 {
@@ -275,6 +294,7 @@ impl Desktop for NativeDesktop {
 mod tests {
     use std::ffi::c_void;
 
+    use windows_sys::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DestroyWindow, WM_GETTEXTLENGTH, WS_CHILD, WS_OVERLAPPED, WS_VISIBLE,
     };
@@ -345,18 +365,41 @@ mod tests {
             }
             panic!("clipboard stayed busy");
         };
+        let text: Vec<u8> = wide("줄 하나\r\n줄 🌴")
+            .into_iter()
+            .flat_map(u16::to_ne_bytes)
+            .collect();
+        let html = unsafe { RegisterClipboardFormatW(wide("HTML Format").as_ptr()) };
+        let marker = unsafe { RegisterClipboardFormatW(wide("Clipboard Viewer Ignore").as_ptr()) };
+        let contents = [
+            (html, b"Version:0.9".to_vec()),
+            (CF_UNICODETEXT, text),
+            (marker, Vec::new()),
+        ];
+
         let before = desktop.clipboard_sequence();
         open();
-        assert!(desktop.replace_clipboard(Some("줄 하나\r\n줄 🌴")));
+        assert!(desktop.replace_clipboard(&contents));
         desktop.close_clipboard();
         assert_ne!(desktop.clipboard_sequence(), before);
         open();
-        assert!(desktop.clipboard_formats().contains(&CF_UNICODETEXT));
+        assert_eq!(
+            desktop.clipboard_formats()[..3],
+            [html, CF_UNICODETEXT, marker]
+        );
+        assert_eq!(desktop.format_name(html), "HTML Format");
+        assert_eq!(desktop.format_name(CF_UNICODETEXT), "");
+        assert!(
+            desktop
+                .clipboard_data(html)
+                .unwrap()
+                .starts_with(b"Version:0.9")
+        );
         assert_eq!(
             desktop.clipboard_text().as_deref(),
             Some("줄 하나\r\n줄 🌴")
         );
-        assert!(desktop.replace_clipboard(None));
+        assert!(desktop.replace_clipboard(&[]));
         assert!(desktop.clipboard_formats().is_empty());
         assert_eq!(desktop.clipboard_text(), None);
         desktop.close_clipboard();
