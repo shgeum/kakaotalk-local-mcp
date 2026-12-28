@@ -967,6 +967,7 @@ mod tests {
             sender: "other",
             sent_at: 1_700_000_000 + log_id,
             text: text.to_owned(),
+            is_text: true,
         }
     }
 

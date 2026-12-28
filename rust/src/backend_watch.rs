@@ -112,7 +112,12 @@ impl BackendIngestionRunner<'_> {
             })?;
         let mut candidates = Vec::new();
         let mut new_text_count = 0;
-        for (index, record) in records.iter().enumerate() {
+        let texts = records
+            .iter()
+            .filter(|record| record.is_text)
+            .cloned()
+            .collect::<Vec<_>>();
+        for (index, record) in texts.iter().enumerate() {
             if record.log_id <= cursor {
                 continue;
             }
@@ -145,7 +150,7 @@ impl BackendIngestionRunner<'_> {
                 "source_label": room.source_label,
                 "source_people": room.source_people,
                 "received_at": iso_timestamp(record.sent_at),
-                "context": candidate_context(&records, index),
+                "context": candidate_context(&texts, index),
                 "signals": signals,
             });
             candidates.push((candidate_id, source_fingerprint, payload));
@@ -449,6 +454,7 @@ mod tests {
                 sender: "self",
                 sent_at: 1_700_000_000,
                 text: format!("메시지 {log_id}"),
+                is_text: true,
             })
             .collect::<Vec<_>>();
         let ids = |records: &[BackendRecord]| {
@@ -473,6 +479,7 @@ mod tests {
                 sender: if index % 2 == 0 { "other" } else { "self" },
                 sent_at: 1_700_000_000 + index,
                 text: format!("메시지 {index}"),
+                is_text: true,
             })
             .collect::<Vec<_>>();
         let context = candidate_context(&records, 5);

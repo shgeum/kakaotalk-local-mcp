@@ -33,7 +33,9 @@ pub struct BackendRecord {
     pub log_id: i64,
     pub sender: &'static str,
     pub sent_at: i64,
+    /// For anything but a plain message, a label such as `[사진]` and what KakaoTalk shows for it.
     pub text: String,
+    pub is_text: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -578,6 +580,32 @@ fn caught_up(connection: &Connection, observed_through: i64) -> Result<bool> {
     Ok(observed_through >= max_chat_log_id(connection)?)
 }
 
+/// None for system notices, deleted messages and rows with nothing to show.
+fn labelled(message_type: i64, text: &str) -> Option<String> {
+    let label = match message_type {
+        1 | 26 => "", // 26 is a reply. Its own text is in the same column.
+        2 | 27 => "[사진]",
+        3 => "[동영상]",
+        4 | 17 => "[연락처]",
+        5 => "[음성]",
+        6 | 12 | 20 | 22 | 25 => "[이모티콘]",
+        13 => "[일정]",
+        14 => "[투표]",
+        16 => "[위치]",
+        18 => "[파일]",
+        71 => "[공유]",
+        // Deleting a message adds 0x4000 to its type.
+        2..0x4000 if !text.is_empty() => "[기타]",
+        _ => return None,
+    };
+    match (label, text) {
+        ("", "") => None,
+        ("", text) => Some(text.to_owned()),
+        (label, text) if label.contains(text) => Some(label.to_owned()),
+        (label, text) => Some(format!("{label} {text}")),
+    }
+}
+
 fn read_record_rows(
     mut rows: rusqlite::Rows<'_>,
     self_author_id: i64,
@@ -593,14 +621,11 @@ fn read_record_rows(
             continue;
         };
         *observed_through = (*observed_through).max(log_id);
-        if message_type != Some(1) {
-            continue;
-        }
-        let Some(author_id) = author_id else {
+        let (Some(author_id), Some(message_type)) = (author_id, message_type) else {
             continue;
         };
-        let text = text_value(row.get_ref(3)?).trim().to_owned();
-        if !text.is_empty() {
+        let text = labelled(message_type, text_value(row.get_ref(3)?).trim());
+        if let Some(text) = text {
             records.push(BackendRecord {
                 log_id,
                 sender: if author_id == self_author_id {
@@ -610,6 +635,7 @@ fn read_record_rows(
                 },
                 sent_at,
                 text,
+                is_text: message_type == 1,
             });
         }
     }
@@ -1426,7 +1452,7 @@ mod tests {
     }
 
     #[test]
-    fn reader_includes_bounded_context_and_advances_over_non_text_rows() {
+    fn reader_includes_bounded_context_and_every_new_row() {
         let connection = Connection::open_in_memory().unwrap();
         connection.execute_batch(
             "CREATE TABLE chatLogs(id INTEGER PRIMARY KEY, authorId INTEGER, type INTEGER, message TEXT, sendAt INTEGER);
@@ -1440,7 +1466,12 @@ mod tests {
                 .iter()
                 .map(|record| (record.log_id, record.sender))
                 .collect::<Vec<_>>(),
-            vec![(1, OTHER_SENDER), (2, SELF_SENDER), (3, OTHER_SENDER)]
+            vec![
+                (1, OTHER_SENDER),
+                (2, SELF_SENDER),
+                (3, OTHER_SENDER),
+                (4, OTHER_SENDER)
+            ]
         );
     }
 
@@ -1485,6 +1516,38 @@ mod tests {
         enter_room(&mut rooms, "닫힌 방", night, 0).unwrap();
         enter_room(&mut rooms, "닫힌 방", None, 3).unwrap();
         assert_eq!(rooms.opened.len(), 3);
+    }
+
+    #[test]
+    fn photos_files_and_replies_are_kept_with_a_label() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection.execute_batch(
+            "CREATE TABLE chatLogs(logId INTEGER, authorId INTEGER, type INTEGER, message TEXT, sendAt INTEGER);
+             INSERT INTO chatLogs VALUES
+               (1, 2, 1, '글', 1), (2, 2, 2, '사진', 2), (3, 2, 18, '견적서.pdf', 3), (4, 1, 26, '네 확인했습니다', 4),
+               (5, 2, 71, '공유한 제목', 5), (6, 2, 12, '', 6), (7, 2, 27, '사진 3장', 7), (8, 2, 999, '새 종류', 8),
+               (9, 2, 999, '', 9), (10, 2, 0, '{\"feedType\":4}', 10), (11, 2, 16385, '지운 글', 11), (12, 2, 1, ' ', 12);",
+        ).unwrap();
+        let (records, through) = read_chat_records(&connection, 0, 1, 20, 0).unwrap();
+        let kept = records
+            .iter()
+            .map(|r| (r.log_id, r.is_text, r.text.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kept,
+            [
+                (1, true, "글"),
+                (2, false, "[사진]"),
+                (3, false, "[파일] 견적서.pdf"),
+                (4, false, "네 확인했습니다"),
+                (5, false, "[공유] 공유한 제목"),
+                (6, false, "[이모티콘]"),
+                (7, false, "[사진] 사진 3장"),
+                (8, false, "[기타] 새 종류"),
+            ]
+        );
+        // System notices and deleted messages are passed over, not read again.
+        assert_eq!(through, 12);
     }
 
     #[test]
