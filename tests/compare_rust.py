@@ -13,9 +13,12 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
+
+from hermes_kakao_mcp.state import StateStore
 
 SCHEDULE_TEXT = "9월 3일 오후 2시 조교 회의가 있습니다."
 TRANSCRIPTS = {
@@ -178,6 +181,85 @@ def comparable(label: str, result: dict[str, Any]) -> Any:
     return mask(result["structuredContent"]), masked_text
 
 
+def check_mixed_use(rust: str, root: Path) -> list[str]:
+    """Rust serves MCP while the Python backend watcher writes to the same files."""
+    problems = []
+    config = root / "config.json"
+    backend = {"enabled": True, "mode": "ram_only_v2", "room_ids": ["schedule"]}
+    config.write_text(
+        json.dumps({**CONFIG, "adapter": "win32", "backend_collector": backend}), encoding="utf-8"
+    )
+    reports = [
+        json.loads(
+            subprocess.run(
+                [*command, "--config", str(config), "validate-config"],
+                capture_output=True,
+                check=True,
+                env={**os.environ, "PYTHONUTF8": "1"},
+            ).stdout
+        )
+        for command in ([sys.executable, "-m", "hermes_kakao_mcp.cli"], [rust])
+    ]
+    if reports[0] != reports[1] or not reports[1]["backend_collector_enabled"]:
+        problems.append(f"config with a backend collector: {reports}")
+
+    config.write_text(json.dumps(CONFIG), encoding="utf-8")
+    source_hash, batches = "a" * 64, 100
+    store = StateStore(root / "state" / "test.sqlite3")
+    store.ensure_backend_cursor(room_id="schedule", source_hash=source_hash, baseline_log_id=0)
+    server = Server([rust, "serve"], config)
+    failures: list[Exception] = []
+
+    def write_batches() -> None:
+        try:
+            for log_id in range(1, batches + 1):
+                candidate = {
+                    "candidate_id": f"candidate-{log_id}",
+                    "source_fingerprint": f"source-{log_id}",
+                    "payload": {"source": "kakao_backend", "context": []},
+                }
+                store.commit_backend_batch(
+                    room_id="schedule",
+                    source_hash=source_hash,
+                    expected_log_id=log_id - 1,
+                    observed_through_log_id=log_id,
+                    candidates=[candidate],
+                )
+                store.update_backend_collector_status(
+                    status="running", watched_room_count=1, mapped_room_count=1
+                )
+        except Exception as exc:
+            failures.append(exc)
+
+    writer = threading.Thread(target=write_batches)
+    writer.start()
+    calls = 0
+    while writer.is_alive() or calls < batches:
+        calls += 1
+        if server.call("kakao_observe_room", room_id="self-test").get("isError"):
+            failures.append(RuntimeError("Rust call failed during concurrent writes"))
+            break
+    writer.join()
+    problems.extend(f"concurrent use: {failure!r}" for failure in failures)
+
+    health = server.call("kakao_health")["structuredContent"]
+    if (health["backend_collector"] or {}).get("status") != "running":
+        problems.append("Rust does not see the Python watcher status")
+    updated = server.call(
+        "kakao_update_schedule_candidate", candidate_id=f"candidate-{batches}", status="dismissed"
+    )
+    server.close()
+    if updated.get("isError"):
+        problems.append(f"Rust could not update a Python candidate: {updated}")
+    pending = {item["candidate_id"] for item in store.pending_schedule_candidates(limit=100)}
+    cursor = store.backend_cursor(room_id="schedule", source_hash=source_hash)
+    store.close()
+    if f"candidate-{batches}" in pending or not pending or cursor != batches:
+        problems.append("Python did not see the update made by Rust")
+    print(f"mixed use: {batches} Python writes during {calls} Rust calls, {len(problems)} problems")
+    return problems
+
+
 def startup_seconds(command: list[str], config: Path) -> float:
     samples = []
     for _ in range(5):
@@ -231,6 +313,12 @@ def main() -> int:
             if observed["baseline"] or observed["eligible_new_count"]:
                 failures += 1
                 print(f"DIFF {reader} could not continue the {writer} state: {observed}")
+
+        mixed = Path(directory) / "mixed"
+        mixed.mkdir()
+        for problem in check_mixed_use(commands["rust"][0], mixed):
+            failures += 1
+            print(f"DIFF {problem}")
 
         print(f"{len(outputs['rust'])} calls compared, {failures} differences")
         for edition, command in commands.items():

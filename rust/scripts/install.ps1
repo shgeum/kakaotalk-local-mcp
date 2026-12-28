@@ -2,12 +2,18 @@
 param(
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "hermes-kakao-mcp"),
     # Start from an existing config.json. Ignored when one is already installed.
-    [string]$ImportConfig
+    [string]$ImportConfig,
+    # Share the config.json of a Python installation, where it is, instead of a copy.
+    [string]$UseConfig
 )
 
 $ErrorActionPreference = "Stop"
 $Exe = Join-Path $InstallDir "hermes-kakao-mcp.exe"
-$Config = Join-Path $InstallDir "config.json"
+$Config = if ($UseConfig) {
+    (Resolve-Path -LiteralPath $UseConfig).ProviderPath
+} else {
+    Join-Path $InstallDir "config.json"
+}
 
 $Running = @(Get-Process -Name "hermes-kakao-mcp" -ErrorAction SilentlyContinue |
     Where-Object { $_.Path -eq $Exe })

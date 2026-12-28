@@ -51,6 +51,11 @@ try {
     $Marked | Set-Content -LiteralPath $Source -Encoding ascii
     $Imported = Install $Source
     Assert ((Get-Content -Raw -LiteralPath $Imported.config).Trim() -eq $Marked) "an existing config.json can be imported"
+
+    $Shared = & (Join-Path $Release "install.ps1") -InstallDir $Target -UseConfig $Source |
+        Out-String | ConvertFrom-Json
+    Assert (-not $Shared.config_created -and $Shared.config -eq $Source) "a Python config.json can be shared in place"
+    Assert ($Shared.mcp_client_config.mcpServers."kakaotalk-local".args[1] -eq $Source) "the client config points at the shared config.json"
 } finally {
     Remove-Item -LiteralPath $Target -Recurse -Force -ErrorAction SilentlyContinue
 }

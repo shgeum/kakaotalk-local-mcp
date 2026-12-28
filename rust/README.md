@@ -10,7 +10,7 @@ Python 버전을 Rust exe 하나로 옮기는 작업입니다. **읽기 전용**
 
 `config.json`과 상태 DB는 Python 버전과 같은 형식을 씁니다. `send_enabled`는 값이 올바른지만 확인하고 사용하지 않습니다.
 
-backend watcher(DB 감시)는 이 버전에 없습니다. 필요하면 Python 버전을 사용해 주세요.
+backend watcher(DB 감시)는 이 버전에 없습니다. 필요하면 [Python 버전과 함께](#python-버전의-db-감시와-함께-쓰기) 사용해 주세요.
 
 ## 설치
 
@@ -29,6 +29,23 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 ```powershell
 powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\hermes-kakao-mcp\uninstall.ps1"
 ```
+
+## Python 버전의 DB 감시와 함께 쓰기
+
+채팅방 읽기와 MCP 서버는 Rust exe가, DB 감시는 Python 버전이 맡습니다. 두 프로그램이 같은 `config.json`과 상태 DB를 씁니다.
+
+1. 저장소 폴더의 `config.json`을 복사하지 말고 그대로 가리키게 설치합니다. 복사하면 상태 DB가 따로 생겨 DB 감시가 찾은 일정 후보가 보이지 않습니다.
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install.ps1 -UseConfig C:\경로\kakaotalk-local-mcp\config.json
+   ```
+
+2. MCP 클라이언트에는 Rust exe만 등록합니다. 기존 Python 서버 항목은 지웁니다.
+3. DB 감시는 저장소의 `scripts\install-backend-watcher-task.ps1`로 설치하고 제거합니다. 이 폴더의 설치와 제거 스크립트는 Python 버전을 건드리지 않습니다.
+
+- `config.json`을 바꾼 뒤에는 두 프로그램을 모두 다시 시작합니다.
+- DB 감시가 맡은 방에는 `kakao_observe_room`이나 `watch`를 쓰지 않습니다. 같은 메시지가 일정 후보로 두 번 등록될 수 있습니다.
+- DB 감시는 시작할 때 카카오톡 창을 잠깐 엽니다. 그 순간에 Rust로 읽으면 실패할 수 있으며, 잠시 뒤 다시 읽으면 됩니다.
 
 ## PC에서 확인하기
 
