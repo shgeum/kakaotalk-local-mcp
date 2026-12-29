@@ -10,7 +10,8 @@ use std::path::{Path, PathBuf};
 use chrono::{Local, Timelike};
 use encoding_rs::EUC_KR;
 use rusqlite::types::ValueRef;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, params, params_from_iter};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
@@ -54,10 +55,33 @@ impl BackendRecord {
 }
 
 /// Where KakaoTalk's server keeps a photo, a set of photos or a file until it expires.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Photo,
+    Video,
+    File,
+}
+
+impl AttachmentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Photo => "photo",
+            Self::Video => "video",
+            Self::File => "file",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
+    pub kind: AttachmentKind,
     /// The file name. None for photos.
     pub name: Option<String>,
+    /// Number of files represented by this KakaoTalk message.
+    #[serde(default)]
+    pub count: usize,
+    /// Short-lived KakaoTalk download references. These are never written to the history cache.
     pub urls: Vec<String>,
 }
 
@@ -634,21 +658,35 @@ fn attachment(message_type: i64, stored: &Value) -> Option<Attachment> {
         let value = stored.get(key)?.as_str()?.trim();
         (!value.is_empty()).then(|| value.to_owned())
     };
-    let (name, urls) = match message_type {
-        2 => (None, vec![text("url")?]),
+    let (kind, name, urls) = match message_type {
+        2 => (AttachmentKind::Photo, None, vec![text("url")?]),
+        3 => (AttachmentKind::Video, None, vec![text("url")?]),
         27 => (
+            AttachmentKind::Photo,
             None,
             stored
                 .get("imageUrls")?
                 .as_array()?
                 .iter()
-                .filter_map(|url| url.as_str().map(str::to_owned))
+                .filter_map(|url| {
+                    let value = url.as_str()?.trim();
+                    (!value.is_empty()).then(|| value.to_owned())
+                })
                 .collect(),
         ),
-        18 => (Some(text("name")?), vec![text("url")?]),
+        18 => (
+            AttachmentKind::File,
+            Some(text("name")?),
+            vec![text("url")?],
+        ),
         _ => return None,
     };
-    (!urls.is_empty()).then_some(Attachment { name, urls })
+    (!urls.is_empty()).then_some(Attachment {
+        kind,
+        name,
+        count: urls.len(),
+        urls,
+    })
 }
 
 fn read_record_rows(
@@ -1041,6 +1079,61 @@ impl EphemeralV2Collector {
             cursor = observed_through;
         }
         Ok(cursor)
+    }
+
+    /// Read exact cached log IDs so media metadata can be added without another full scan.
+    pub fn read_records_by_ids(
+        &self,
+        room_id: &str,
+        log_ids: &[i64],
+    ) -> Result<Vec<BackendRecord>> {
+        if log_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if log_ids.len() > 10_000 {
+            return Err(Error::new(
+                "backend_batch_too_large",
+                "Attachment metadata lookup is limited to 10000 log IDs per call",
+            ));
+        }
+        let room = self
+            .rooms
+            .get(room_id)
+            .ok_or_else(|| Error::new("backend_room_not_ready", "The backend room is not ready"))?;
+        let connection =
+            crate::backend_crypto::open_encrypted_snapshot(&room.source_path, &room.key)?;
+        let (id, author, kind, message, time) = required_chat_columns(&connection)?;
+        let stored = pick(
+            &table_columns(&connection, "chatLogs")?,
+            &["attachement", "attachment"],
+        );
+        let selected = [&id, &author, &kind, &message, &time]
+            .into_iter()
+            .map(|column| quote_identifier(column))
+            .chain(std::iter::once(
+                stored.map_or("NULL".to_owned(), |column| quote_identifier(&column)),
+            ))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = std::iter::repeat_n("?", log_ids.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let query = format!(
+            "SELECT {selected} FROM chatLogs WHERE {} IN ({placeholders}) ORDER BY {}",
+            quote_identifier(&id),
+            quote_identifier(&id)
+        );
+        let mut statement = connection.prepare(&query)?;
+        let rows = statement.query(params_from_iter(log_ids.iter()))?;
+        let mut records = Vec::new();
+        let mut observed_through = 0;
+        read_record_rows(
+            rows,
+            self_author_id(self)?,
+            &mut observed_through,
+            &mut records,
+        )?;
+        Ok(records)
     }
 
     pub fn changed_room_ids(&self) -> Result<Vec<String>> {
@@ -1689,7 +1782,7 @@ mod tests {
                 Some((Some("견적서.pdf"), 1)),
                 Some((None, 2)),
                 None,
-                None
+                Some((None, 1))
             ]
         );
     }

@@ -101,6 +101,12 @@ fn prepare_call(name: &str, arguments: &Arguments) -> ArgumentResult<Option<Tool
             let log_id = arguments.integer("log_id", -1)?;
             Box::new(move |service| service.read_long_message(&room_id, log_id))
         }
+        "kakao_save_attachment" => {
+            let room_id = arguments.string("room_id")?;
+            let log_id = arguments.integer("log_id", -1)?;
+            let index = arguments.integer("index", 0)?;
+            Box::new(move |service| service.save_attachment(&room_id, log_id, index))
+        }
         "kakao_observe_room" => {
             let room_id = arguments.string("room_id")?;
             Box::new(move |service| service.observe_room(&room_id))
@@ -237,7 +243,7 @@ mod tests {
 
     #[test]
     fn every_listed_tool_is_implemented() {
-        assert_eq!(TOOLS.len(), 9);
+        assert_eq!(TOOLS.len(), 10);
         for tool in TOOLS.iter() {
             let required = tool.input_schema.get("required").and_then(Value::as_array);
             let arguments = required

@@ -138,6 +138,7 @@ MCP 클라이언트의 stdio 서버 설정에서 다음 실행 파일을 등록�
 | `kakao_allowed_rooms` | 허용된 불투명 방 ID만 반환합니다. |
 | `kakao_read_room` | 기본 최근 100개와 fingerprint를 읽고, `start_date`, `end_date`로 포함 날짜 범위(`YYYY-MM-DD`)를 지정합니다. DB 감시 대상으로 지정한 방은 첫 호출에서 해당 방의 로컬 DB를 페이지 단위로 캐시에 적재하고, 이후에는 새 로그만 동기화합니다. `is_truncated`가 참인 메시지는 `log_id`를 사용해 장문 도구에서 원문을 별도로 읽습니다. |
 | `kakao_read_long_message` | DB 캐시에 있는 잘린 장문 하나의 원문을 가져옵니다. 카카오 CDN의 유효한 참조가 있을 때 원문을 로컬 캐시에 저장합니다. |
+| `kakao_save_attachment` | `kakao_read_room`에서 받은 `log_id`와 첨부 `index`로 사진·영상·파일 하나를 요청 시 저장합니다. 파일은 상태 폴더의 `media` 아래에 보관되고, 메시지 결과에 로컬 경로와 `file_uri`가 연결됩니다. |
 | `kakao_observe_room` | 기준선을 만들거나 신규 메시지 이벤트를 생성합니다. |
 | `kakao_poll_events` | 로컬에 저장된 신규 이벤트를 가져옵니다. |
 | `kakao_poll_schedule_candidates` | 분석 대기 중인 일정 후보를 가져옵니다. |

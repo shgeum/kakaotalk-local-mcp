@@ -136,6 +136,7 @@ After connecting, call only `kakao_health` first to verify the local bridge stat
 | `kakao_allowed_rooms` | Returns only allowed opaque room IDs. |
 | `kakao_read_room` | Reads up to the latest 100 messages by default, with optional inclusive `start_date` and `end_date` bounds. For database-selected rooms, the first call pages the local database into a cache and later calls add only new rows. Use `log_id` with the long-message tool when `is_truncated` is true. |
 | `kakao_read_long_message` | Reads one truncated message body from its cached KakaoTalk reference and stores a successful result in the local history cache. |
+| `kakao_save_attachment` | Saves one photo, video, or file on request using the message `log_id` and attachment `index`. The copy is stored under the state folder's `media` directory and linked back in `kakao_read_room` with a local path and `file_uri`. |
 | `kakao_observe_room` | Creates a baseline or generates new-message events. |
 | `kakao_poll_events` | Retrieves new events stored locally. |
 | `kakao_poll_schedule_candidates` | Retrieves schedule candidates awaiting analysis. |

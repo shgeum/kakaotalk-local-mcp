@@ -10,6 +10,8 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
+
 use crate::errors::{Error, Result};
 use crate::extract;
 use crate::state::{PendingAttachment, StateStore};
@@ -22,6 +24,7 @@ const HOSTS: [&str; 3] = [
 ];
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
 const LONG_TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
+const MEDIA_MAX_BYTES: u64 = 256 * 1024 * 1024;
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(90);
 /// Recognizing the text of a long scan takes about a second for each page.
 const READ_LIMIT: Duration = Duration::from_secs(120);
@@ -215,6 +218,143 @@ pub fn read_long_text(reference: &str) -> Result<String> {
     })
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedMedia {
+    pub mime_type: String,
+    pub byte_size: u64,
+    pub sha256: String,
+}
+
+fn copy_media_stream(
+    reader: &mut impl Read,
+    writer: &mut impl Write,
+    max_bytes: u64,
+) -> Result<(u64, String)> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut byte_size = 0u64;
+    loop {
+        let count = reader.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        byte_size += count as u64;
+        if byte_size > max_bytes {
+            return Err(Error::new(
+                "media_too_large",
+                "The attachment exceeds the 256 MiB local download limit",
+            ));
+        }
+        writer.write_all(&buffer[..count])?;
+        hasher.update(&buffer[..count]);
+    }
+    let digest = hasher.finalize();
+    Ok((
+        byte_size,
+        digest.iter().map(|byte| format!("{byte:02x}")).collect(),
+    ))
+}
+
+/// Stream one allowlisted KakaoTalk media URL to a temporary local file.
+pub fn download_media_to_file(url: &str, destination: &Path) -> Result<DownloadedMedia> {
+    if !on_kakao_server(url) {
+        return Err(Error::new(
+            "media_reference_unsupported",
+            "The attachment is not hosted on an approved KakaoTalk file server",
+        ));
+    }
+    #[cfg(windows)]
+    {
+        download_media_windows(url, destination)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = destination;
+        Err(Error::new(
+            "windows_required",
+            "Saving KakaoTalk media requires Windows",
+        ))
+    }
+}
+
+#[cfg(windows)]
+fn download_media_windows(url: &str, destination: &Path) -> Result<DownloadedMedia> {
+    use ureq::tls::{TlsConfig, TlsProvider};
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(DOWNLOAD_LIMIT))
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .proxy(None)
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::NativeTls)
+                .build(),
+        )
+        .build()
+        .into();
+    let response = agent.get(url).call().map_err(|_| {
+        Error::new(
+            "media_fetch_failed",
+            "The KakaoTalk attachment could not be fetched right now",
+        )
+    })?;
+    match response.status().as_u16() {
+        200 => {}
+        408 | 429 | 500.. => {
+            return Err(Error::new(
+                "media_fetch_failed",
+                "The KakaoTalk attachment could not be fetched right now",
+            ));
+        }
+        _ => {
+            return Err(Error::new(
+                "media_unavailable",
+                "The KakaoTalk attachment is unavailable or its download link expired",
+            ));
+        }
+    }
+    if response.body().content_length() > Some(MEDIA_MAX_BYTES) {
+        return Err(Error::new(
+            "media_too_large",
+            "The attachment exceeds the 256 MiB local download limit",
+        ));
+    }
+    let mime_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .split(';')
+        .next()
+        .unwrap_or("application/octet-stream")
+        .trim()
+        .to_ascii_lowercase();
+    let (_, body) = response.into_parts();
+    let mut reader = body.into_reader().take(MEDIA_MAX_BYTES + 1);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    let result = (|| -> Result<(u64, String)> {
+        let copied = copy_media_stream(&mut reader, &mut file, MEDIA_MAX_BYTES)?;
+        file.sync_all()?;
+        Ok(copied)
+    })();
+    drop(file);
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(destination);
+        return Err(error);
+    }
+    let (byte_size, sha256) = result?;
+    Ok(DownloadedMedia {
+        mime_type,
+        byte_size,
+        sha256,
+    })
+}
+
 #[cfg(windows)]
 fn download(url: &str) -> std::result::Result<Vec<u8>, Download> {
     download_with_limit(url, MAX_BYTES)
@@ -346,7 +486,9 @@ mod tests {
             is_cut: false,
             long_text_ref: None,
             attachment: Some(Attachment {
+                kind: crate::backend_v2::AttachmentKind::File,
                 name: name.map(str::to_owned),
+                count: urls.len(),
                 urls: urls.iter().map(|url| (*url).to_owned()).collect(),
             }),
         };
@@ -470,5 +612,21 @@ mod tests {
         ] {
             assert!(long_text_url(path).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn media_stream_is_hashed_and_stops_at_its_size_limit() {
+        let mut bytes = Vec::new();
+        let (size, digest) =
+            copy_media_stream(&mut std::io::Cursor::new(b"photo"), &mut bytes, 5).unwrap();
+        assert_eq!(size, 5);
+        assert_eq!(bytes, b"photo");
+        assert_eq!(
+            digest,
+            "55c64d0fcd6f9d5f7c828093857e3fdfda68478bb4e9bd24d481ef391c7804e8"
+        );
+        let error =
+            copy_media_stream(&mut std::io::Cursor::new(b"large"), &mut Vec::new(), 4).unwrap_err();
+        assert_eq!(error.code(), "media_too_large");
     }
 }

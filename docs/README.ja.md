@@ -119,6 +119,7 @@ MCPクライアントのstdioサーバー設定に、次の実行ファイルを
 | `kakao_allowed_rooms` | 許可された不透明なルームIDだけを返します。 |
 | `kakao_read_room` | 既定では最新の100件までを読み取ります。DB対象ルームでは初回にローカルDBをページ単位でキャッシュし、以降は新しい行だけを追加します。`is_truncated`がtrueのメッセージは`log_id`を使って長文取得ツールで読み取れます。 |
 | `kakao_read_long_message` | キャッシュされたKakaoTalk参照から切り詰められたメッセージ本文を取得し、成功した本文をローカル履歴キャッシュに保存します。 |
+| `kakao_save_attachment` | メッセージの`log_id`と添付ファイルの`index`を指定して、写真・動画・ファイルを要求時に保存します。状態フォルダーの`media`に保存され、`kakao_read_room`の結果にローカルパスと`file_uri`が関連付けられます。 |
 | `kakao_observe_room` | ベースラインを作成するか、新着メッセージイベントを生成します。 |
 | `kakao_poll_events` | ローカルに保存された新着イベントを取得します。 |
 | `kakao_poll_schedule_candidates` | 分析待ちの予定候補を取得します。 |

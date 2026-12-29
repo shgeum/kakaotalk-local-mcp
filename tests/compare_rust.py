@@ -56,7 +56,7 @@ VOLATILE = {"created_at", "received_at"}
 # The Rust edition is read-only by design.
 PYTHON_ONLY = {"kakao_prepare_reply", "kakao_commit_reply", "kakao_operation_status"}
 # Long-message retrieval is implemented by the Rust database reader only.
-RUST_ONLY = {"kakao_read_long_message"}
+RUST_ONLY = {"kakao_read_long_message", "kakao_save_attachment"}
 
 
 class Server:

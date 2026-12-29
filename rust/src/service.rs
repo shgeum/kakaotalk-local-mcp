@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use serde_json::{Map, Value, json};
@@ -8,11 +9,11 @@ use crate::adapters::KakaoAdapter;
 use crate::adapters::mock::MockKakaoAdapter;
 use crate::adapters::win32::{Timing, native_adapter};
 use crate::attachments;
-use crate::backend_v2::EphemeralV2Collector;
+use crate::backend_v2::{Attachment, AttachmentKind, EphemeralV2Collector};
 use crate::config::{AdapterKind, RoomConfig, Settings};
 use crate::errors::{Error, Result};
 use crate::fingerprint::{message_digest, sha256_hex, snapshot_fingerprint};
-use crate::history_cache::HistoryCache;
+use crate::history_cache::{HistoryCache, StoredMedia};
 use crate::models::{ChatSnapshot, Message};
 use crate::parser::parse_chat_text;
 use crate::schedule_gate::detect_schedule_candidate;
@@ -20,6 +21,71 @@ use crate::state::StateStore;
 
 const SNAPSHOT_ATTEMPTS: usize = 5;
 const VIP_CATEGORY: &str = "vip_professor";
+
+fn file_uri(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    let absolute = if path.as_bytes().get(1) == Some(&b':') {
+        format!("/{path}")
+    } else {
+        path
+    };
+    let mut uri = String::from("file://");
+    for byte in absolute.bytes() {
+        if byte.is_ascii_alphanumeric() || b"/-._~:".contains(&byte) {
+            uri.push(byte as char);
+        } else {
+            uri.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    uri
+}
+
+fn media_extension(mime_type: &str, name: Option<&str>, kind: AttachmentKind) -> String {
+    let known = match mime_type {
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/heic" | "image/heif" => Some("heic"),
+        "video/mp4" => Some("mp4"),
+        "video/quicktime" => Some("mov"),
+        "video/webm" => Some("webm"),
+        "video/3gpp" => Some("3gp"),
+        _ => None,
+    };
+    if let Some(extension) = known {
+        return extension.to_owned();
+    }
+    name.and_then(|name| name.rsplit_once('.').map(|(_, ext)| ext))
+        .filter(|extension| {
+            !extension.is_empty()
+                && extension.len() <= 10
+                && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| match kind {
+            AttachmentKind::Photo => "jpg".to_owned(),
+            AttachmentKind::Video => "mp4".to_owned(),
+            AttachmentKind::File => "bin".to_owned(),
+        })
+}
+
+fn attachment_entry(attachment: &Attachment, index: usize, saved: Option<&StoredMedia>) -> Value {
+    let path = saved
+        .filter(|media| Path::new(&media.local_path).is_file())
+        .map(|media| media.local_path.clone());
+    json!({
+        "index": index,
+        "kind": attachment.kind.as_str(),
+        "name": attachment.name,
+        "saved": path.is_some(),
+        "local_path": path,
+        "file_uri": path.as_deref().map(|path| file_uri(Path::new(path))),
+        "mime_type": saved.map(|media| media.mime_type.as_str()),
+        "byte_size": saved.map(|media| media.byte_size),
+        "sha256": saved.map(|media| media.sha256.as_str()),
+    })
+}
 
 fn parse_date_bound(value: Option<&str>, field: &str) -> Result<Option<NaiveDate>> {
     let Some(value) = value else {
@@ -358,6 +424,14 @@ impl KakaoService {
                 })?;
             }
             cache.mark_initial_scan_complete(&room_id, &source_hash)?;
+            loop {
+                let pending = cache.pending_attachment_log_ids(&room_id, &source_hash, 10_000)?;
+                if pending.is_empty() {
+                    break;
+                }
+                let records = reader.read_records_by_ids(&room_id, &pending)?;
+                cache.update_attachment_metadata(&room_id, &source_hash, &pending, &records)?;
+            }
         }
         Ok(())
     }
@@ -422,22 +496,34 @@ impl KakaoService {
             })
             .collect();
         let fingerprint = snapshot_fingerprint(&room.room_id, &messages);
-        let result_messages = records
-            .iter()
-            .zip(&messages)
-            .map(|(record, message)| {
-                json!({
-                    "log_id": record.log_id,
-                    "date": message.date,
-                    "sender": message.sender,
-                    "sender_role": record.sender,
-                    "time": message.time,
-                    "text": message.text,
-                    "kind": message.kind,
-                    "is_truncated": record.is_cut,
-                })
-            })
-            .collect::<Vec<_>>();
+        let mut result_messages = Vec::with_capacity(records.len());
+        for (record, message) in records.iter().zip(&messages) {
+            let attachments = if let Some(attachment) = &record.attachment {
+                let saved = cache.saved_media(&room.room_id, &source_hash, record.log_id)?;
+                (0..attachment.count.max(saved.len()))
+                    .map(|index| {
+                        attachment_entry(
+                            attachment,
+                            index,
+                            saved.iter().find(|m| m.index == index as i64),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            result_messages.push(json!({
+                "log_id": record.log_id,
+                "date": message.date,
+                "sender": message.sender,
+                "sender_role": record.sender,
+                "time": message.time,
+                "text": message.text,
+                "kind": message.kind,
+                "is_truncated": record.is_cut,
+                "attachments": attachments,
+            }));
+        }
         Ok(json!({
             "ok": true,
             "room_id": room.room_id,
@@ -504,6 +590,166 @@ impl KakaoService {
             })?
             .store_long_text(room_id, &source_hash, log_id, &text)?;
         Ok(long_message_result(room_id, log_id, &record, text))
+    }
+
+    /// Explicitly download one photo, video, or file attached to a database-backed message.
+    pub fn save_attachment(&mut self, room_id: &str, log_id: i64, index: i64) -> Result<Value> {
+        self.room(room_id)?;
+        if index < 0 {
+            return Err(Error::new(
+                "invalid_attachment_index",
+                "Attachment index must be zero or greater",
+            ));
+        }
+        if !self.is_backend_room(room_id) {
+            return Err(Error::new(
+                "backend_room_not_enabled",
+                "Saving an attachment requires a room enabled for local database reading",
+            ));
+        }
+        self.ensure_backend_history_cache()?;
+        let source_hash = self
+            .backend_reader
+            .as_ref()
+            .ok_or_else(|| Error::new("backend_not_ready", "The database reader is not ready"))?
+            .source_identity(room_id)?
+            .0;
+        let cached_attachment = self
+            .history_cache
+            .as_ref()
+            .ok_or_else(|| {
+                Error::new(
+                    "history_cache_unavailable",
+                    "The history cache is not ready",
+                )
+            })?
+            .message(room_id, &source_hash, log_id)?
+            .ok_or_else(|| Error::new("message_not_found", "No cached message has that log_id"))?
+            .attachment
+            .ok_or_else(|| {
+                Error::new(
+                    "attachment_not_found",
+                    "The message has no saved attachment metadata",
+                )
+            })?;
+        let attachment_index = usize::try_from(index).map_err(|_| {
+            Error::new(
+                "invalid_attachment_index",
+                "Attachment index must be zero or greater",
+            )
+        })?;
+        if attachment_index >= cached_attachment.count {
+            return Err(Error::new(
+                "attachment_not_found",
+                "No attachment exists at that index for the message",
+            ));
+        }
+        if let Some(saved) = self
+            .history_cache
+            .as_ref()
+            .ok_or_else(|| {
+                Error::new(
+                    "history_cache_unavailable",
+                    "The history cache is not ready",
+                )
+            })?
+            .saved_media_item(room_id, &source_hash, log_id, index)?
+            .filter(|saved| Path::new(&saved.local_path).is_file())
+        {
+            return Ok(json!({
+                "ok": true,
+                "room_id": room_id,
+                "log_id": log_id,
+                "attachment": attachment_entry(&cached_attachment, attachment_index, Some(&saved)),
+                "cached": true,
+            }));
+        }
+
+        // Resolve a fresh short-lived URL from KakaoTalk's database at the moment of use.
+        let fresh_record = self
+            .backend_reader
+            .as_ref()
+            .ok_or_else(|| Error::new("backend_not_ready", "The database reader is not ready"))?
+            .read_records_by_ids(room_id, &[log_id])?
+            .into_iter()
+            .find(|record| record.log_id == log_id)
+            .ok_or_else(|| {
+                Error::new(
+                    "attachment_unavailable",
+                    "The attachment is no longer in the KakaoTalk database",
+                )
+            })?;
+        let attachment = fresh_record.attachment.as_ref().ok_or_else(|| {
+            Error::new(
+                "attachment_unavailable",
+                "The attachment reference is no longer available",
+            )
+        })?;
+        let url = attachment.urls.get(attachment_index).ok_or_else(|| {
+            Error::new(
+                "attachment_unavailable",
+                "The attachment reference is no longer available",
+            )
+        })?;
+
+        let media_root = self
+            .settings
+            .state_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("media")
+            .join(sha256_hex(room_id.as_bytes()))
+            .join(log_id.to_string());
+        std::fs::create_dir_all(&media_root)?;
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let temporary = media_root.join(format!(
+            ".{log_id}-{index}-{}-{nonce}.part",
+            std::process::id()
+        ));
+        let downloaded = attachments::download_media_to_file(url, &temporary)?;
+        let extension = media_extension(
+            &downloaded.mime_type,
+            attachment.name.as_deref(),
+            attachment.kind,
+        );
+        let final_path = media_root.join(format!(
+            "{index}-{}.{}",
+            &downloaded.sha256[..16],
+            extension
+        ));
+        if final_path.exists() {
+            let _ = std::fs::remove_file(&temporary);
+        } else if let Err(error) = std::fs::rename(&temporary, &final_path) {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error.into());
+        }
+        let saved = StoredMedia {
+            index,
+            kind: attachment.kind,
+            name: attachment.name.clone(),
+            local_path: final_path.to_string_lossy().into_owned(),
+            mime_type: downloaded.mime_type,
+            byte_size: i64::try_from(downloaded.byte_size).unwrap_or(i64::MAX),
+            sha256: downloaded.sha256,
+        };
+        self.history_cache
+            .as_mut()
+            .ok_or_else(|| {
+                Error::new(
+                    "history_cache_unavailable",
+                    "The history cache is not ready",
+                )
+            })?
+            .store_media(room_id, &source_hash, log_id, &saved)?;
+        Ok(json!({
+            "ok": true,
+            "room_id": room_id,
+            "log_id": log_id,
+            "attachment": attachment_entry(attachment, attachment_index, Some(&saved)),
+            "cached": false,
+        }))
     }
 
     /// The source message and up to three before it, with senders reduced to roles.
@@ -698,5 +944,69 @@ impl KakaoService {
             status,
             calendar_event_id,
         )?))
+    }
+}
+
+#[cfg(test)]
+mod media_tests {
+    use super::*;
+    #[test]
+    fn media_paths_and_extensions_are_safe_and_readable() {
+        assert_eq!(
+            file_uri(Path::new(r"E:\kakaotalk-mcp\photo 1.jpg")),
+            "file:///E:/kakaotalk-mcp/photo%201.jpg"
+        );
+        assert_eq!(
+            media_extension("video/mp4", Some("wrong.pdf"), AttachmentKind::Video),
+            "mp4"
+        );
+        assert_eq!(
+            media_extension(
+                "application/octet-stream",
+                Some("문서.PDF"),
+                AttachmentKind::File
+            ),
+            "pdf"
+        );
+        assert_eq!(
+            media_extension(
+                "application/octet-stream",
+                Some("../bad"),
+                AttachmentKind::File
+            ),
+            "bin"
+        );
+        assert_eq!(
+            media_extension("application/octet-stream", None, AttachmentKind::Video),
+            "mp4"
+        );
+    }
+
+    #[test]
+    fn message_attachment_output_has_an_index_and_only_a_local_file_link() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("photo.jpg");
+        std::fs::write(&path, b"photo").unwrap();
+        let attachment = Attachment {
+            kind: AttachmentKind::Photo,
+            name: None,
+            count: 1,
+            urls: Vec::new(),
+        };
+        let saved = StoredMedia {
+            index: 0,
+            kind: AttachmentKind::Photo,
+            name: None,
+            local_path: path.to_string_lossy().into_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            byte_size: 5,
+            sha256: "a".repeat(64),
+        };
+        let entry = attachment_entry(&attachment, 0, Some(&saved));
+        assert_eq!(entry["index"], 0);
+        assert_eq!(entry["kind"], "photo");
+        assert_eq!(entry["saved"], true);
+        assert!(entry["file_uri"].as_str().unwrap().starts_with("file://"));
+        assert!(entry.get("url").is_none());
     }
 }

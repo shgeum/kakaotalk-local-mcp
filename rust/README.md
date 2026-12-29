@@ -1,6 +1,6 @@
 # KakaoTalk Local MCP, Rust 버전
 
-Windows x64에서 Python 설치 없이 exe 하나로 실행합니다. MCP 도구는 8개이며 카카오톡 메시지는 **읽기 전용**입니다. 채팅방을 열면 메시지가 읽음으로 표시될 수 있습니다.
+Windows x64에서 Python 설치 없이 exe 하나로 실행합니다. MCP 도구는 10개이며 카카오톡 메시지는 **읽기 전용**입니다. 채팅방을 열면 메시지가 읽음으로 표시될 수 있습니다.
 
 `config.json`과 상태 DB는 Python 버전과 같은 형식을 씁니다. `send_enabled`는 값이 올바른지만 확인하고 사용하지 않습니다.
 

@@ -30,7 +30,7 @@
     },
     {
       "name": "kakao_read_room",
-      "description": "Read up to the latest 100 messages from an exact allowlisted room by default.\n\nstart_date and end_date are optional inclusive YYYY-MM-DD bounds. Set max_messages for\nanother output count. Rooms selected in backend_collector are read from the local KakaoTalk\ndatabase. The first read scans only the configured rooms into a local cache, then later reads\nadd new database rows and query that cache. Key recovery may open those rooms in KakaoTalk and\nmark messages as read. Other allowed rooms use the visible KakaoTalk UI. Long database messages\ninclude log_id and is_truncated. Use kakao_read_long_message for one full body.\n",
+      "description": "Read up to the latest 100 messages from an exact allowlisted room by default.\n\nstart_date and end_date are optional inclusive YYYY-MM-DD bounds. Set max_messages for\nanother output count. Rooms selected in backend_collector are read from the local KakaoTalk\ndatabase. The first read scans only the configured rooms into a local cache, then later reads\nadd new database rows and query that cache. Key recovery may open those rooms in KakaoTalk and\nmark messages as read. Other allowed rooms use the visible KakaoTalk UI. Long database messages\ninclude log_id and is_truncated. Use kakao_read_long_message for one full body. Attachments\ninclude an index and whether a local copy exists. Use kakao_save_attachment to save one.\n",
       "inputSchema": {
         "properties": {
           "room_id": {
@@ -95,6 +95,25 @@
       "outputSchema": {
         "additionalProperties": true,
         "title": "kakao_read_long_messageDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_save_attachment",
+      "description": "Save one attachment from a database-backed message to the local media folder. Call this only when the user asks to save or open the photo, video, or file. The file is downloaded on demand from KakaoTalk's approved media servers, limited to 256 MiB, and linked to log_id and attachment index. Signed KakaoTalk download URLs are refreshed from the local database and are never stored in the history cache. The returned local_path and file_uri point to the saved copy.",
+      "inputSchema": {
+        "properties": {
+          "room_id": {"title": "Room Id", "type": "string"},
+          "log_id": {"title": "Log Id", "type": "integer"},
+          "index": {"default": 0, "minimum": 0, "title": "Attachment Index", "type": "integer"}
+        },
+        "required": ["room_id", "log_id"],
+        "title": "kakao_save_attachmentArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_save_attachmentDictOutput",
         "type": "object"
       }
     },

@@ -119,6 +119,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps
 | `kakao_allowed_rooms` | 仅返回已允许的不透明聊天室 ID。 |
 | `kakao_read_room` | 默认最多读取最近 100 条消息。数据库指定的聊天室会在首次调用时分页写入本地缓存，之后只同步新记录。`is_truncated`为true时，可使用`log_id`调用长消息工具读取全文。 |
 | `kakao_read_long_message` | 根据缓存的 KakaoTalk 引用读取一条被截断消息的全文，并将成功结果保存到本地历史缓存。 |
+| `kakao_save_attachment` | 使用消息的`log_id`和附件`index`按需保存一张图片、一段视频或一个文件。副本保存在状态目录的`media`文件夹中，并在`kakao_read_room`结果中关联本地路径和`file_uri`。 |
 | `kakao_observe_room` | 创建基线或生成新消息事件。 |
 | `kakao_poll_events` | 获取本地存储的新事件。 |
 | `kakao_poll_schedule_candidates` | 获取等待分析的日程候选项。 |
