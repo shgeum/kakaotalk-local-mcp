@@ -117,7 +117,7 @@ MCPクライアントのstdioサーバー設定に、次の実行ファイルを
 |---|---|
 | `kakao_health` | メッセージを読まずに実行状態と承認済みの送信元エイリアスを確認します。 |
 | `kakao_allowed_rooms` | 許可された不透明なルームIDだけを返します。 |
-| `kakao_read_room` | 既定ではKakaoTalkがコピーできる会話全体を読み取ります。`start_date`と`end_date`で`YYYY-MM-DD`形式の両端を含む期間を指定できます。 |
+| `kakao_read_room` | 既定では最新の100件までを読み取ります。`start_date`と`end_date`で`YYYY-MM-DD`形式の両端を含む期間を指定し、`max_messages`で件数を増やせます。 |
 | `kakao_observe_room` | ベースラインを作成するか、新着メッセージイベントを生成します。 |
 | `kakao_poll_events` | ローカルに保存された新着イベントを取得します。 |
 | `kakao_poll_schedule_candidates` | 分析待ちの予定候補を取得します。 |

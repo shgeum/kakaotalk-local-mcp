@@ -236,12 +236,11 @@ impl KakaoService {
                 start.is_none_or(|bound| date >= bound) && end.is_none_or(|bound| date <= bound)
             })
             .collect();
-        if let Some(limit) = max_messages {
-            let first = messages
-                .len()
-                .saturating_sub(usize::try_from(limit.max(1)).unwrap_or(usize::MAX));
-            messages = messages.split_off(first);
-        }
+        let limit = max_messages.unwrap_or(100).max(1);
+        let first = messages
+            .len()
+            .saturating_sub(usize::try_from(limit).unwrap_or(usize::MAX));
+        messages = messages.split_off(first);
         Ok(json!({
             "ok": true,
             "room_id": room_id,

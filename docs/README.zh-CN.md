@@ -117,7 +117,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps
 |---|---|
 | `kakao_health` | 在不读取消息的情况下检查运行状态和已批准的来源别名。 |
 | `kakao_allowed_rooms` | 仅返回已允许的不透明聊天室 ID。 |
-| `kakao_read_room` | 默认读取 KakaoTalk 可复制的完整对话，并支持使用 `YYYY-MM-DD` 格式的 `start_date` 和 `end_date` 指定包含首尾日期的范围。 |
+| `kakao_read_room` | 默认最多读取最近 100 条可用消息，并支持使用 `YYYY-MM-DD` 格式的 `start_date` 和 `end_date` 指定包含首尾日期的范围。设置 `max_messages` 可读取更多。 |
 | `kakao_observe_room` | 创建基线或生成新消息事件。 |
 | `kakao_poll_events` | 获取本地存储的新事件。 |
 | `kakao_poll_schedule_candidates` | 获取等待分析的日程候选项。 |

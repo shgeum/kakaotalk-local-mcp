@@ -134,7 +134,7 @@ After connecting, call only `kakao_health` first to verify the local bridge stat
 |---|---|
 | `kakao_health` | Checks runtime status and approved source aliases without reading messages. |
 | `kakao_allowed_rooms` | Returns only allowed opaque room IDs. |
-| `kakao_read_room` | Reads the full transcript KakaoTalk exposes by default, with optional inclusive `start_date` and `end_date` bounds in `YYYY-MM-DD` format. |
+| `kakao_read_room` | Reads up to the latest 100 available messages by default, with optional inclusive `start_date` and `end_date` bounds in `YYYY-MM-DD` format. Set `max_messages` to read more. |
 | `kakao_observe_room` | Creates a baseline or generates new-message events. |
 | `kakao_poll_events` | Retrieves new events stored locally. |
 | `kakao_poll_schedule_candidates` | Retrieves schedule candidates awaiting analysis. |

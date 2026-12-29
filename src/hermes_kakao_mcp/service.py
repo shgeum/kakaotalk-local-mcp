@@ -173,11 +173,8 @@ class KakaoService:
                 and (start is None or message.date >= start.isoformat())
                 and (end is None or message.date <= end.isoformat())
             )
-        messages = (
-            messages
-            if max_messages is None
-            else messages[-max(1, max_messages) :]
-        )
+        message_limit = 100 if max_messages is None else max(1, max_messages)
+        messages = messages[-message_limit:]
         return {
             "ok": True,
             "room_id": room_id,

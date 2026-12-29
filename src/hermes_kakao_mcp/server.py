@@ -52,15 +52,15 @@ def kakao_allowed_rooms() -> dict[str, Any]:
 @app.tool()
 def kakao_read_room(
     room_id: str,
-    max_messages: int | None = None,
+    max_messages: int = 100,
     start_date: str | None = None,
     end_date: str | None = None,
 ) -> dict[str, Any]:
-    """Read all messages available from one exact allowlisted room by default.
+    """Read up to the latest 100 messages from an exact allowlisted room by default.
 
-    start_date and end_date are optional inclusive YYYY-MM-DD bounds. Messages without a recognized
-    date are omitted when a date bound is used. Set max_messages only for an explicit output cap.
-    KakaoTalk can return only messages available in its copied transcript.
+    start_date and end_date are optional inclusive YYYY-MM-DD bounds. Messages without a
+    recognized date are omitted when a date bound is used. Set max_messages for another output
+    count. KakaoTalk can return only messages available in its copied transcript.
 
     On Windows a closed room is searched and opened through the visible KakaoTalk UI,
     title-verified, and closed after the stable read. The previous foreground and text

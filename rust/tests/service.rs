@@ -135,11 +135,11 @@ fn snapshot_waits_for_two_matching_reads_in_one_session() {
 }
 
 #[test]
-fn read_room_returns_full_transcript_by_default() {
+fn read_room_defaults_to_latest_hundred_and_filters_by_date() {
     let mut transcript = String::from(
         "[테스트방] [대화상대 2명]\n2026년 8월 19일 수요일\n[상대] [오전 10:00] 이전 날짜\n2026년 8월 20일 목요일\n",
     );
-    for index in 0..65 {
+    for index in 0..120 {
         transcript.push_str(&format!("[상대] [오전 10:00] 메시지 {index}\n"));
     }
     let mut fixture = Fixture::new(json!({}), &[&transcript]);
@@ -150,14 +150,19 @@ fn read_room_returns_full_transcript_by_default() {
         .unwrap();
     let date_filtered = fixture
         .service
-        .read_room("self-test", None, Some("2026-08-20"), Some("2026-08-20"))
+        .read_room(
+            "self-test",
+            Some(200),
+            Some("2026-08-20"),
+            Some("2026-08-20"),
+        )
         .unwrap();
 
-    assert_eq!(result["messages"].as_array().unwrap().len(), 66);
-    assert_eq!(result["messages"][0]["text"], "이전 날짜");
-    assert_eq!(result["messages"][65]["text"], "메시지 64");
-    assert_eq!(date_filtered["messages"].as_array().unwrap().len(), 65);
-    assert_eq!(date_filtered["messages"][0]["date"], "2026-08-20");
+    assert_eq!(result["messages"].as_array().unwrap().len(), 100);
+    assert_eq!(result["messages"][0]["text"], "메시지 20");
+    assert_eq!(result["messages"][99]["text"], "메시지 119");
+    assert_eq!(date_filtered["messages"].as_array().unwrap().len(), 120);
+    assert_eq!(date_filtered["messages"][0]["text"], "메시지 0");
     assert_eq!(date_filtered["date_range"]["start_date"], "2026-08-20");
 }
 

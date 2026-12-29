@@ -43,7 +43,7 @@ def test_read_room_returns_all_messages_by_default_and_honors_explicit_cap(tmp_p
         "[테스트방] [대화상대 2명]\n2026년 8월 19일 수요일\n"
         "[상대] [오전 10:00] 이전 날짜\n2026년 8월 20일 목요일\n"
         + "".join(
-            f"[상대] [오전 10:00] 메시지 {index}\n" for index in range(65)
+            f"[상대] [오전 10:00] 메시지 {index}\n" for index in range(120)
         )
     )
     settings = make_settings(tmp_path)
@@ -56,13 +56,18 @@ def test_read_room_returns_all_messages_by_default_and_honors_explicit_cap(tmp_p
         "self-test", start_date="2026-08-20", end_date="2026-08-20"
     )
 
-    assert len(full["messages"]) == 66
-    assert full["messages"][0]["text"] == "이전 날짜"
-    assert full["messages"][-1]["text"] == "메시지 64"
-    assert [message["text"] for message in capped["messages"]] == ["메시지 63", "메시지 64"]
-    assert len(date_filtered["messages"]) == 65
+    assert len(full["messages"]) == 100
+    assert full["messages"][0]["text"] == "메시지 20"
+    assert full["messages"][-1]["text"] == "메시지 119"
+    assert [message["text"] for message in capped["messages"]] == ["메시지 118", "메시지 119"]
+    all_in_range = service.read_room(
+        "self-test", max_messages=200, start_date="2026-08-20", end_date="2026-08-20"
+    )
+    assert len(date_filtered["messages"]) == 100
     assert date_filtered["messages"][0]["date"] == "2026-08-20"
     assert date_filtered["date_range"]["start_date"] == "2026-08-20"
+    assert len(all_in_range["messages"]) == 120
+    assert all_in_range["messages"][0]["text"] == "메시지 0"
 
 
 def test_read_room_rejects_invalid_date_range_before_reading(tmp_path) -> None:
