@@ -96,6 +96,11 @@ fn prepare_call(name: &str, arguments: &Arguments) -> ArgumentResult<Option<Tool
                 )
             })
         }
+        "kakao_read_long_message" => {
+            let room_id = arguments.string("room_id")?;
+            let log_id = arguments.integer("log_id", -1)?;
+            Box::new(move |service| service.read_long_message(&room_id, log_id))
+        }
         "kakao_observe_room" => {
             let room_id = arguments.string("room_id")?;
             Box::new(move |service| service.observe_room(&room_id))
@@ -232,13 +237,21 @@ mod tests {
 
     #[test]
     fn every_listed_tool_is_implemented() {
-        assert_eq!(TOOLS.len(), 8);
+        assert_eq!(TOOLS.len(), 9);
         for tool in TOOLS.iter() {
             let required = tool.input_schema.get("required").and_then(Value::as_array);
             let arguments = required
                 .into_iter()
                 .flatten()
-                .map(|key| (key.as_str().unwrap().to_owned(), json!("x")))
+                .map(|key| {
+                    let key = key.as_str().unwrap().to_owned();
+                    let value = if key == "log_id" {
+                        json!(7)
+                    } else {
+                        json!("x")
+                    };
+                    (key, value)
+                })
                 .collect();
             let call = prepare_call(&tool.name, &Arguments(arguments));
             assert!(matches!(call, Ok(Some(_))), "{}", tool.name);

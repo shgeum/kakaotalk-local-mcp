@@ -1081,6 +1081,7 @@ mod tests {
             text: text.to_owned(),
             is_text: true,
             is_cut: false,
+            long_text_ref: None,
             attachment: None,
         }
     }

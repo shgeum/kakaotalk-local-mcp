@@ -9,6 +9,7 @@ pub mod config;
 pub mod errors;
 pub mod extract;
 pub mod fingerprint;
+pub mod history_cache;
 pub mod models;
 pub mod parser;
 pub mod room_setup;

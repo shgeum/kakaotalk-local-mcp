@@ -15,8 +15,13 @@ use crate::extract;
 use crate::state::{PendingAttachment, StateStore};
 use crate::watcher::Stop;
 
-const HOSTS: [&str; 2] = ["talk.kakaocdn.net", "dn.talk.kakao.com"];
+const HOSTS: [&str; 3] = [
+    "talk.kakaocdn.net",
+    "dn.talk.kakao.com",
+    "dn-m.talk.kakao.com",
+];
 const MAX_BYTES: u64 = 50 * 1024 * 1024;
+const LONG_TEXT_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const DOWNLOAD_LIMIT: Duration = Duration::from_secs(90);
 /// Recognizing the text of a long scan takes about a second for each page.
 const READ_LIMIT: Duration = Duration::from_secs(120);
@@ -158,8 +163,70 @@ fn on_kakao_server(url: &str) -> bool {
         .is_some_and(|(host, _)| HOSTS.contains(&host))
 }
 
+fn long_text_url(reference: &str) -> Result<String> {
+    if on_kakao_server(reference) {
+        return Ok(reference.to_owned());
+    }
+    // KakaoTalk stores long text as a path such as /talkm/<room>/<message>/<file>.txt.
+    // Bind relative references to the one observed KakaoTalk media host. Restrict every
+    // segment so an attachment value cannot escape the host or address another endpoint.
+    let Some(path) = reference.strip_prefix("/talkm/") else {
+        return Err(Error::new(
+            "long_message_reference_unsupported",
+            "The cached long-message reference is not a supported KakaoTalk text path",
+        ));
+    };
+    if path.is_empty()
+        || path.bytes().any(|byte| b"?#\\%".contains(&byte))
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+        || !path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/-_.".contains(&byte))
+        || !path.ends_with(".txt")
+    {
+        return Err(Error::new(
+            "long_message_reference_unsupported",
+            "The cached long-message reference is not a supported KakaoTalk text path",
+        ));
+    }
+    Ok(format!("https://dn-m.talk.kakao.com{reference}"))
+}
+
+/// Fetch one long-message body from a KakaoTalk media URL or stored text path.
+pub fn read_long_text(reference: &str) -> Result<String> {
+    let url = long_text_url(reference)?;
+    let bytes = download_long_text(&url).map_err(|failure| match failure {
+        Download::Later => Error::new(
+            "long_message_fetch_failed",
+            "The KakaoTalk long-message content could not be fetched right now",
+        ),
+        Download::Never => Error::new(
+            "long_message_unavailable",
+            "The KakaoTalk server did not provide the text or it exceeded the local size limit",
+        ),
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        Error::new(
+            "long_message_encoding_unsupported",
+            "The fetched long-message content is not UTF-8 text",
+        )
+    })
+}
+
 #[cfg(windows)]
 fn download(url: &str) -> std::result::Result<Vec<u8>, Download> {
+    download_with_limit(url, MAX_BYTES)
+}
+
+#[cfg(windows)]
+fn download_long_text(url: &str) -> std::result::Result<Vec<u8>, Download> {
+    download_with_limit(url, LONG_TEXT_MAX_BYTES)
+}
+
+#[cfg(windows)]
+fn download_with_limit(url: &str, max_bytes: u64) -> std::result::Result<Vec<u8>, Download> {
     use ureq::tls::{TlsConfig, TlsProvider};
 
     if !on_kakao_server(url) {
@@ -184,13 +251,13 @@ fn download(url: &str) -> std::result::Result<Vec<u8>, Download> {
         408 | 429 | 500.. => return Err(Download::Later),
         _ => return Err(Download::Never),
     }
-    if response.body().content_length() > Some(MAX_BYTES) {
+    if response.body().content_length() > Some(max_bytes) {
         return Err(Download::Never);
     }
     match response
         .body_mut()
         .with_config()
-        .limit(MAX_BYTES)
+        .limit(max_bytes)
         .read_to_vec()
     {
         Ok(bytes) => Ok(bytes),
@@ -202,6 +269,12 @@ fn download(url: &str) -> std::result::Result<Vec<u8>, Download> {
 #[cfg(not(windows))]
 fn download(_: &str) -> std::result::Result<Vec<u8>, Download> {
     let _ = (on_kakao_server, MAX_BYTES, DOWNLOAD_LIMIT);
+    Err(Download::Never)
+}
+
+#[cfg(not(windows))]
+fn download_long_text(_: &str) -> std::result::Result<Vec<u8>, Download> {
+    let _ = LONG_TEXT_MAX_BYTES;
     Err(Download::Never)
 }
 
@@ -271,6 +344,7 @@ mod tests {
             text: "[파일]".to_owned(),
             is_text: false,
             is_cut: false,
+            long_text_ref: None,
             attachment: Some(Attachment {
                 name: name.map(str::to_owned),
                 urls: urls.iter().map(|url| (*url).to_owned()).collect(),
@@ -365,6 +439,9 @@ mod tests {
     #[test]
     fn only_kakaotalk_addresses_are_downloaded() {
         assert!(on_kakao_server("https://talk.kakaocdn.net/dna/a/b.jpg?x=1"));
+        assert!(on_kakao_server(
+            "https://dn-m.talk.kakao.com/talkm/a/b/c.txt"
+        ));
         for url in [
             "http://talk.kakaocdn.net/a",
             "https://talk.kakaocdn.net.example.com/a",
@@ -374,6 +451,24 @@ mod tests {
             "file:///c:/a",
         ] {
             assert!(!on_kakao_server(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn long_text_paths_are_bound_to_the_kakao_media_host() {
+        assert_eq!(
+            long_text_url("/talkm/room/message/text.txt").unwrap(),
+            "https://dn-m.talk.kakao.com/talkm/room/message/text.txt"
+        );
+        for path in [
+            "//example.com/talkm/file.txt",
+            "/talkf/room/message/file.txt",
+            "/talkm/../secret.txt",
+            "/talkm/room/message/file.txt?redirect=https://example.com",
+            "/talkm/room/message\\file.txt",
+            "/talkm/room/message/file.pdf",
+        ] {
+            assert!(long_text_url(path).is_err(), "{path}");
         }
     }
 }

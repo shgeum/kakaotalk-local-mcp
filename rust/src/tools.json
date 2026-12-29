@@ -30,7 +30,7 @@
     },
     {
       "name": "kakao_read_room",
-      "description": "Read up to the latest 100 messages from an exact allowlisted room by default.\n\nstart_date and end_date are optional inclusive YYYY-MM-DD bounds. Messages without a\nrecognized date are omitted when a date bound is used. Set max_messages for another output\ncount. KakaoTalk can return only messages available in its copied transcript.\n\nOn Windows a closed room is searched and opened through the visible KakaoTalk UI,\ntitle-verified, and closed after the stable read. The previous foreground and text\nclipboard are restored. Non-text clipboards fail closed without mutation.\n",
+      "description": "Read up to the latest 100 messages from an exact allowlisted room by default.\n\nstart_date and end_date are optional inclusive YYYY-MM-DD bounds. Set max_messages for\nanother output count. Rooms selected in backend_collector are read from the local KakaoTalk\ndatabase. The first read scans only the configured rooms into a local cache, then later reads\nadd new database rows and query that cache. Key recovery may open those rooms in KakaoTalk and\nmark messages as read. Other allowed rooms use the visible KakaoTalk UI. Long database messages\ninclude log_id and is_truncated. Use kakao_read_long_message for one full body.\n",
       "inputSchema": {
         "properties": {
           "room_id": {
@@ -68,6 +68,33 @@
       "outputSchema": {
         "additionalProperties": true,
         "title": "kakao_read_roomDictOutput",
+        "type": "object"
+      }
+    },
+    {
+      "name": "kakao_read_long_message",
+      "description": "Read the full body for one truncated message from a database-enabled allowlisted room.\n\nCall this after kakao_read_room returns is_truncated=true and use that message's log_id.\nThe cached database reference is fetched only from KakaoTalk's approved file servers and is\nkept in memory during the call. Expired or unsupported references return an explicit error.\n",
+      "inputSchema": {
+        "properties": {
+          "room_id": {
+            "title": "Room Id",
+            "type": "string"
+          },
+          "log_id": {
+            "title": "Log Id",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "room_id",
+          "log_id"
+        ],
+        "title": "kakao_read_long_messageArguments",
+        "type": "object"
+      },
+      "outputSchema": {
+        "additionalProperties": true,
+        "title": "kakao_read_long_messageDictOutput",
         "type": "object"
       }
     },

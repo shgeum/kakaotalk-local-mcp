@@ -1,15 +1,18 @@
 use std::collections::BTreeMap;
 
-use chrono::NaiveDate;
+use chrono::{DateTime, Local, NaiveDate, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 
 use crate::VERSION;
 use crate::adapters::KakaoAdapter;
 use crate::adapters::mock::MockKakaoAdapter;
 use crate::adapters::win32::{Timing, native_adapter};
+use crate::attachments;
+use crate::backend_v2::EphemeralV2Collector;
 use crate::config::{AdapterKind, RoomConfig, Settings};
 use crate::errors::{Error, Result};
 use crate::fingerprint::{message_digest, sha256_hex, snapshot_fingerprint};
+use crate::history_cache::HistoryCache;
 use crate::models::{ChatSnapshot, Message};
 use crate::parser::parse_chat_text;
 use crate::schedule_gate::detect_schedule_candidate;
@@ -37,6 +40,19 @@ fn parse_date_bound(value: Option<&str>, field: &str) -> Result<Option<NaiveDate
     Ok(Some(date))
 }
 
+fn local_midnight_epoch(date: NaiveDate) -> Result<i64> {
+    let midnight = date
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| Error::new("invalid_date_range", "The date boundary is out of range"))?;
+    Local
+        .from_local_datetime(&midnight)
+        .single()
+        .or_else(|| Local.from_local_datetime(&midnight).earliest())
+        .or_else(|| Local.from_local_datetime(&midnight).latest())
+        .map(|datetime| datetime.timestamp())
+        .ok_or_else(|| Error::new("invalid_date_range", "The date boundary is out of range"))
+}
+
 fn ok(fields: Map<String, Value>) -> Value {
     let mut result = Map::from_iter([("ok".to_owned(), json!(true))]);
     result.extend(fields);
@@ -51,19 +67,50 @@ fn count_by<'a>(values: impl Iterator<Item = &'a str>) -> BTreeMap<&'a str, usiz
     counts
 }
 
+fn long_message_result(
+    room_id: &str,
+    log_id: i64,
+    record: &crate::backend_v2::BackendRecord,
+    text: String,
+) -> Value {
+    let timestamp =
+        DateTime::<Utc>::from_timestamp(record.sent_at, 0).map(|value| value.with_timezone(&Local));
+    json!({
+        "ok": true,
+        "room_id": room_id,
+        "log_id": log_id,
+        "sender_role": record.sender,
+        "date": timestamp.map(|value| value.format("%Y-%m-%d").to_string()),
+        "time": timestamp.map(|value| value.format("%H:%M:%S").to_string()),
+        "text": text,
+        "cached": true,
+    })
+}
+
 /// Methods take `&mut self`: one caller at a time may drive the KakaoTalk UI.
 pub struct KakaoService {
     settings: Settings,
     adapter: Box<dyn KakaoAdapter>,
     state: StateStore,
+    history_cache: Option<HistoryCache>,
+    backend_reader: Option<EphemeralV2Collector>,
 }
 
 impl KakaoService {
     pub fn new(settings: Settings, adapter: Box<dyn KakaoAdapter>) -> Result<Self> {
+        let history_cache = if settings.backend_enabled() {
+            Some(HistoryCache::open(
+                &settings.state_path.with_file_name("chat-history.sqlite3"),
+            )?)
+        } else {
+            None
+        };
         Ok(Self {
             state: StateStore::open(&settings.state_path)?,
             settings,
             adapter,
+            history_cache,
+            backend_reader: None,
         })
     }
 
@@ -218,6 +265,9 @@ impl KakaoService {
                 "start_date must be on or before end_date",
             ));
         }
+        if self.is_backend_room(room_id) {
+            return self.read_database_room(&room, max_messages, start, end, start_date, end_date);
+        }
         let (snapshot, fingerprint) = self.snapshot(&room)?;
         let mut messages: Vec<&Message> = snapshot
             .messages
@@ -249,6 +299,211 @@ impl KakaoService {
             "date_range": {"start_date": start_date, "end_date": end_date},
             "messages": messages,
         }))
+    }
+
+    fn is_backend_room(&self, room_id: &str) -> bool {
+        self.settings
+            .backend_collector
+            .as_ref()
+            .filter(|backend| backend.enabled)
+            .is_some_and(|backend| backend.room_ids.iter().any(|id| id == room_id))
+    }
+
+    fn ensure_backend_history_cache(&mut self) -> Result<()> {
+        let selected_room_ids = self
+            .settings
+            .backend_collector
+            .as_ref()
+            .filter(|backend| backend.enabled)
+            .map(|backend| backend.room_ids.clone())
+            .ok_or_else(|| {
+                Error::new(
+                    "backend_disabled",
+                    "The local database history reader is not enabled",
+                )
+            })?;
+        if self.backend_reader.is_none() {
+            let mut reader = EphemeralV2Collector::new(self.settings.clone());
+            reader.bootstrap(self.adapter.as_mut())?;
+            self.backend_reader = Some(reader);
+        }
+        let reader = self.backend_reader.as_ref().ok_or_else(|| {
+            Error::new(
+                "backend_not_ready",
+                "The local database reader is not ready",
+            )
+        })?;
+        let cache = self.history_cache.as_mut().ok_or_else(|| {
+            Error::new(
+                "history_cache_unavailable",
+                "The local history cache is not ready",
+            )
+        })?;
+        for room_id in selected_room_ids {
+            let (source_hash, _) = reader.source_identity(&room_id)?;
+            let progress = cache.ensure_room(&room_id, &source_hash)?;
+            let scan = reader.scan_to_current(
+                &room_id,
+                progress.last_log_id,
+                1_000,
+                |records, through| cache.store_page(&room_id, &source_hash, records, through),
+            );
+            if let Err(error) = scan {
+                if error.code() != "backend_cursor_ahead" {
+                    return Err(error);
+                }
+                cache.reset_room(&room_id, &source_hash)?;
+                reader.scan_to_current(&room_id, 0, 1_000, |records, through| {
+                    cache.store_page(&room_id, &source_hash, records, through)
+                })?;
+            }
+            cache.mark_initial_scan_complete(&room_id, &source_hash)?;
+        }
+        Ok(())
+    }
+
+    fn read_database_room(
+        &mut self,
+        room: &RoomConfig,
+        max_messages: Option<i64>,
+        start: Option<NaiveDate>,
+        end: Option<NaiveDate>,
+        start_date: Option<&str>,
+        end_date: Option<&str>,
+    ) -> Result<Value> {
+        self.ensure_backend_history_cache()?;
+        let reader = self.backend_reader.as_ref().ok_or_else(|| {
+            Error::new(
+                "backend_not_ready",
+                "The local database reader is not ready",
+            )
+        })?;
+        let (source_hash, _) = reader.source_identity(&room.room_id)?;
+        let start_at = start.map(local_midnight_epoch).transpose()?;
+        let end_before = end
+            .and_then(|date| date.succ_opt())
+            .map(local_midnight_epoch)
+            .transpose()?;
+        let cache = self.history_cache.as_ref().ok_or_else(|| {
+            Error::new(
+                "history_cache_unavailable",
+                "The local history cache is not ready",
+            )
+        })?;
+        let records = cache.history(
+            &room.room_id,
+            &source_hash,
+            start_at,
+            end_before,
+            max_messages.unwrap_or(100).max(1),
+        )?;
+        let messages: Vec<Message> = records
+            .iter()
+            .map(|record| {
+                let timestamp = DateTime::<Utc>::from_timestamp(record.sent_at, 0)
+                    .map(|value| value.with_timezone(&Local));
+                Message {
+                    date: timestamp.map(|value| value.format("%Y-%m-%d").to_string()),
+                    sender: if record.sender == crate::backend_v2::SELF_SENDER {
+                        if room.my_name.is_empty() {
+                            "self".to_owned()
+                        } else {
+                            room.my_name.clone()
+                        }
+                    } else {
+                        "other".to_owned()
+                    },
+                    time: timestamp
+                        .map(|value| value.format("%H:%M:%S").to_string())
+                        .unwrap_or_default(),
+                    text: record.text.clone(),
+                    kind: if record.is_text { "text" } else { "attachment" },
+                }
+            })
+            .collect();
+        let fingerprint = snapshot_fingerprint(&room.room_id, &messages);
+        let result_messages = records
+            .iter()
+            .zip(&messages)
+            .map(|(record, message)| {
+                json!({
+                    "log_id": record.log_id,
+                    "date": message.date,
+                    "sender": message.sender,
+                    "sender_role": record.sender,
+                    "time": message.time,
+                    "text": message.text,
+                    "kind": message.kind,
+                    "is_truncated": record.is_cut,
+                })
+            })
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "ok": true,
+            "room_id": room.room_id,
+            "read_source": "local_database_cache",
+            "fingerprint": fingerprint,
+            "member_count": null,
+            "date_range": {"start_date": start_date, "end_date": end_date},
+            "messages": result_messages,
+        }))
+    }
+
+    pub fn read_long_message(&mut self, room_id: &str, log_id: i64) -> Result<Value> {
+        self.room(room_id)?;
+        if !self.is_backend_room(room_id) {
+            return Err(Error::new(
+                "backend_room_not_enabled",
+                "Long-message detail requires a room enabled for local database reading",
+            ));
+        }
+        self.ensure_backend_history_cache()?;
+        let source_hash = self
+            .backend_reader
+            .as_ref()
+            .ok_or_else(|| {
+                Error::new(
+                    "backend_not_ready",
+                    "The local database reader is not ready",
+                )
+            })?
+            .source_identity(room_id)?
+            .0;
+        let cache = self.history_cache.as_ref().ok_or_else(|| {
+            Error::new(
+                "history_cache_unavailable",
+                "The local history cache is not ready",
+            )
+        })?;
+        let record = cache
+            .message(room_id, &source_hash, log_id)?
+            .ok_or_else(|| Error::new("message_not_found", "No cached message has that log_id"))?;
+        if let Some(text) = cache.full_text(room_id, &source_hash, log_id)? {
+            return Ok(long_message_result(room_id, log_id, &record, text));
+        }
+        if !record.is_cut {
+            return Err(Error::new(
+                "message_not_truncated",
+                "The requested message is not marked as a long message",
+            ));
+        }
+        let reference = record.long_text_ref.as_deref().ok_or_else(|| {
+            Error::new(
+                "long_message_reference_missing",
+                "The local database does not contain a long-message reference",
+            )
+        })?;
+        let text = attachments::read_long_text(reference)?;
+        self.history_cache
+            .as_mut()
+            .ok_or_else(|| {
+                Error::new(
+                    "history_cache_unavailable",
+                    "The local history cache is not ready",
+                )
+            })?
+            .store_long_text(room_id, &source_hash, log_id, &text)?;
+        Ok(long_message_result(room_id, log_id, &record, text))
     }
 
     /// The source message and up to three before it, with senders reduced to roles.

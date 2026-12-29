@@ -38,6 +38,8 @@ pub struct BackendRecord {
     pub is_text: bool,
     /// KakaoTalk stores only the start of a very long message.
     pub is_cut: bool,
+    /// Opaque KakaoTalk reference for a long message. Kept in RAM and never returned to callers.
+    pub long_text_ref: Option<String>,
     pub attachment: Option<Attachment>,
 }
 
@@ -672,6 +674,8 @@ fn read_record_rows(
             let stored =
                 serde_json::from_str::<Value>(&text_value(row.get_ref(5)?)).unwrap_or(Value::Null);
             let full_size = stored["s"].as_u64().unwrap_or(0);
+            let is_cut =
+                message_type == 1 && stored["path"].is_string() && full_size > text.len() as u64;
             records.push(BackendRecord {
                 log_id,
                 sender: if author_id == self_author_id {
@@ -681,9 +685,10 @@ fn read_record_rows(
                 },
                 sent_at,
                 is_text: message_type == 1,
-                is_cut: message_type == 1
-                    && stored["path"].is_string()
-                    && full_size > text.len() as u64,
+                is_cut,
+                long_text_ref: is_cut
+                    .then(|| stored["path"].as_str().map(str::to_owned))
+                    .flatten(),
                 attachment: attachment(message_type, &stored),
                 text,
             });
@@ -1004,6 +1009,40 @@ impl EphemeralV2Collector {
         Ok((records, observed_through))
     }
 
+    /// Page through the current database snapshot while opening its decrypted view only once.
+    pub fn scan_to_current(
+        &self,
+        room_id: &str,
+        after_log_id: i64,
+        page_size: i64,
+        mut store_page: impl FnMut(&[BackendRecord], i64) -> Result<()>,
+    ) -> Result<i64> {
+        let room = self
+            .rooms
+            .get(room_id)
+            .ok_or_else(|| Error::new("backend_room_not_ready", "The backend room is not ready"))?;
+        let connection =
+            crate::backend_crypto::open_encrypted_snapshot(&room.source_path, &room.key)?;
+        let maximum = max_chat_log_id(&connection)?;
+        if maximum < after_log_id {
+            return Err(Error::new(
+                "backend_cursor_ahead",
+                "The cached backend cursor is ahead of the current chat database",
+            ));
+        }
+        let mut cursor = after_log_id;
+        while cursor < maximum {
+            let (records, observed_through) =
+                read_chat_records(&connection, cursor, self_author_id(self)?, page_size, 0)?;
+            if observed_through <= cursor {
+                break;
+            }
+            store_page(&records, observed_through)?;
+            cursor = observed_through;
+        }
+        Ok(cursor)
+    }
+
     pub fn changed_room_ids(&self) -> Result<Vec<String>> {
         let mut changed = Vec::new();
         for (room_id, room) in &self.rooms {
@@ -1014,6 +1053,15 @@ impl EphemeralV2Collector {
         }
         Ok(changed)
     }
+}
+
+fn self_author_id(collector: &EphemeralV2Collector) -> Result<i64> {
+    collector.self_author_id.ok_or_else(|| {
+        Error::new(
+            "backend_not_ready",
+            "The backend collector has no self identity",
+        )
+    })
 }
 
 fn add_stats(total: &mut RecoveryStats, next: RecoveryStats) {

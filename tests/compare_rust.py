@@ -55,6 +55,8 @@ CONFIG = {
 VOLATILE = {"created_at", "received_at"}
 # The Rust edition is read-only by design.
 PYTHON_ONLY = {"kakao_prepare_reply", "kakao_commit_reply", "kakao_operation_status"}
+# Long-message retrieval is implemented by the Rust database reader only.
+RUST_ONLY = {"kakao_read_long_message"}
 
 
 class Server:
@@ -111,13 +113,21 @@ def append_outside(state: Path) -> None:
     connection.close()
 
 
-def listed_tools(server: Server) -> list[dict[str, Any]]:
+def listed_tools(server: Server, edition: str) -> list[dict[str, Any]]:
     """Python before 3.13 keeps docstring indentation in the descriptions."""
     tools = server.request("tools/list", {})["tools"]
-    return [
-        {**tool, "description": inspect.cleandoc(tool["description"])} for tool in tools
-        if tool["name"] not in PYTHON_ONLY
-    ]
+    ignored = PYTHON_ONLY | (RUST_ONLY if edition == "rust" else set())
+    result = []
+    for tool in tools:
+        if tool["name"] in ignored:
+            continue
+        normalized = {**tool, "description": inspect.cleandoc(tool["description"])}
+        if tool["name"] == "kakao_read_room":
+            # Each edition documents its own read source. Keep comparing the input/output
+            # schema while excluding this intentionally edition-specific description.
+            normalized["description"] = "edition-specific room read behavior"
+        result.append(normalized)
+    return result
 
 
 def scenario(server: Server, state: Path) -> list[tuple[str, dict[str, Any]]]:
@@ -293,7 +303,7 @@ def main() -> int:
             states[edition] = root / "state" / "test.sqlite3"
             server = Server(command, config)
             listings[edition] = (
-                listed_tools(server),
+                listed_tools(server, edition),
                 server.initialized["protocolVersion"],
             )
             outputs[edition] = scenario(server, states[edition])

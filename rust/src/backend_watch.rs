@@ -476,6 +476,7 @@ mod tests {
                 text: format!("메시지 {log_id}"),
                 is_text: true,
                 is_cut: false,
+                long_text_ref: None,
                 attachment: None,
             })
             .collect::<Vec<_>>();
@@ -503,6 +504,7 @@ mod tests {
                 text: format!("메시지 {index}"),
                 is_text: true,
                 is_cut: false,
+                long_text_ref: None,
                 attachment: None,
             })
             .collect::<Vec<_>>();
